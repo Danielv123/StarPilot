@@ -115,17 +115,21 @@ def torque_range(previous, driver_torque, speed):
   return torch.minimum(torch.maximum(low, rate_low), rate_high), torch.maximum(torch.minimum(high, rate_high), rate_low)
 
 
-def sample_randomization(shape, device, generator, *, nominal: bool = False) -> dict:
+def sample_randomization(shape, device, generator, *, nominal: bool = False, stiction: tuple | None = None) -> dict:
+  """``stiction`` is ``(break_low, break_high, rate_low, rate_high)`` in deg and deg/s, see :func:`stick_slip`."""
   def uniform(low, high):
     return torch.empty(shape, device=device).uniform_(low, high, generator=generator)
+  extra = {}
+  if stiction is not None:
+    extra = {"stick_break": uniform(stiction[0], stiction[1]), "stick_rate": uniform(stiction[2], stiction[3])}
   if nominal:
-    return {
+    return extra | {
       "gain": torch.ones(shape, device=device),
       "bias": torch.zeros(shape, device=device),
       "lag": torch.full(shape, 2, device=device, dtype=torch.long),
       "delay": torch.full(shape, 33, device=device, dtype=torch.long),
     }
-  return {
+  return extra | {
     # The plant's torque authority and a steady torque bias: tyres, load, road crown, wind.
     "gain": uniform(0.7, 1.4),
     "bias": uniform(-0.05, 0.05),
@@ -135,6 +139,27 @@ def sample_randomization(shape, device, generator, *, nominal: bool = False) -> 
     # The planner's lateral delay in frames; the car's own estimate is 0.33 s.
     "delay": torch.randint(25, 43, shape, device=device, generator=generator),
   }
+
+
+STICK_RELEASE_RATE = 150.0  # deg/s, how fast a stuck wheel catches up once it breaks free
+
+
+def stick_slip(angle, pending, stuck, delta, randomization):
+  """Steering friction the learned plant smooths over: the wheel sticks and then catches up.
+
+  The plant's step ``delta`` is the motion the forces ask for. A moving wheel
+  that slows under ``stick_rate`` sticks; while stuck the asked-for motion
+  piles up in ``pending`` until it exceeds ``stick_break``, then the wheel
+  catches up at ``STICK_RELEASE_RATE``. Returns the new (angle, pending, stuck).
+  """
+  pending = pending + delta
+  cap = torch.where(stuck, torch.zeros_like(delta), torch.full_like(delta, STICK_RELEASE_RATE * DT))
+  move = torch.maximum(torch.minimum(pending, cap), -cap)
+  angle = angle + move
+  pending = pending - move
+  slow = (delta.abs() < randomization["stick_rate"] * DT) & (pending.abs() < 1e-4) & (randomization["stick_break"] > 0)
+  stuck = torch.where(stuck, pending.abs() < randomization["stick_break"], slow)
+  return angle, pending, stuck
 
 
 def closed_loop(policy, model, batch: dict, randomization: dict, horizon: int):
@@ -164,6 +189,9 @@ def closed_loop(policy, model, batch: dict, randomization: dict, horizon: int):
   angle_seen, y_seen, error_seen, applied = [], [], [], []
   traces = {name: [] for name in ("y", "setpoint", "u", "angle")}
   torque = batch["u"][..., WARMUP - 1]
+  friction = "stick_break" in randomization
+  pending = torch.zeros_like(angle)
+  stuck = torch.zeros_like(angle, dtype=torch.bool)
   for t in range(WARMUP + horizon):
     recorded = t < WARMUP
     if recorded:
@@ -202,8 +230,22 @@ def closed_loop(policy, model, batch: dict, randomization: dict, horizon: int):
       traces["u"].append(torque)
       traces["angle"].append(angle)
     previous_angle = angle
-    angle = angle + delta
+    if friction and not recorded:
+      # Forward pass with friction; gradients flow as if the wheel moved freely.
+      settled = angle - (pending - pending.detach())
+      settled, pending, stuck = stick_slip(settled, pending, stuck, delta, randomization)
+      angle = settled + pending - pending.detach()
+    else:
+      angle = angle + delta
   return {name: torch.stack(values, dim=-1) for name, values in traces.items()}
+
+
+ERROR_RATE_SPAN = 10  # frames; the error's rate over 0.1 s, slow enough to skip the planner's 20 Hz steps
+
+
+def error_rate(error: torch.Tensor) -> torch.Tensor:
+  """How fast the tracking error changes: the wheel stalling and then catching up while the request moves on."""
+  return (error[..., ERROR_RATE_SPAN:] - error[..., :-ERROR_RATE_SPAN]) / (ERROR_RATE_SPAN * DT)
 
 
 def cost_terms(traces: dict, weights: dict) -> dict:
@@ -217,6 +259,7 @@ def cost_terms(traces: dict, weights: dict) -> dict:
     "slew": weights["slew"] * (slew ** 2).mean(),
     "slew_change": weights["slew_change"] * (slew_change ** 2).mean(),
     "wheel_accel": weights["wheel_accel"] * (wheel_accel ** 2).mean(),
+    "error_rate": weights["error_rate"] * (error_rate(error) ** 2).mean(),
   }
   terms["total"] = sum(terms.values())
   return terms
@@ -236,6 +279,7 @@ def metrics(traces: dict) -> dict:
     "torque_slew_rms": slew.pow(2).mean().sqrt().item(),
     "torque_reversals_per_s": reversals.item(),
     "wheel_accel_rms": wheel_accel.pow(2).mean().sqrt().item(),
+    "error_rate_rms": error_rate(error).pow(2).mean().sqrt().item(),
   }
 
 
@@ -262,6 +306,10 @@ def main() -> int:
   parser.add_argument("--slew-weight", type=float, default=0.02)
   parser.add_argument("--slew-change-weight", type=float, default=2e-4)
   parser.add_argument("--wheel-accel-weight", type=float, default=1e-6)
+  parser.add_argument("--error-rate-weight", type=float, default=0.0,
+                      help="cost on the tracking error's rate, which catches a wheel that sticks and then catches up")
+  parser.add_argument("--stiction", type=float, nargs=4, metavar=("BREAK_LO", "BREAK_HI", "RATE_LO", "RATE_HI"),
+                      help="add stick-slip friction to the plant in training rollouts, drawn per rollout (deg, deg/s)")
   parser.add_argument("--seed", type=int, default=0)
   args = parser.parse_args()
 
@@ -280,7 +328,8 @@ def main() -> int:
   policy = Policy(args.hidden).to(device)
   optimizer = torch.optim.Adam(policy.parameters(), lr=args.lr)
   scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.lr, total_steps=args.steps, pct_start=0.05)
-  weights = {"slew": args.slew_weight, "slew_change": args.slew_change_weight, "wheel_accel": args.wheel_accel_weight}
+  weights = {"slew": args.slew_weight, "slew_change": args.slew_change_weight, "wheel_accel": args.wheel_accel_weight,
+             "error_rate": args.error_rate_weight}
   shape = (model.members, args.batch)
   validation_split = 1 if len(table.starts[1]) else 0
   history = []
@@ -293,7 +342,7 @@ def main() -> int:
     with torch.no_grad():
       for _ in range(batches):
         batch = table.sample(split, *shape, generator, weighted=False)
-        randomization = sample_randomization(shape, device, generator)
+        randomization = sample_randomization(shape, device, generator, stiction=args.stiction)
         traces = closed_loop(policy, model, batch, randomization, args.horizon)
         nominal = closed_loop(policy, model, batch, sample_randomization(shape, device, generator, nominal=True), args.horizon)
         rows = {f"policy_{k}": v for k, v in metrics(traces).items()}
@@ -307,7 +356,7 @@ def main() -> int:
 
   for step in range(1, args.steps + 1):
     batch = table.sample(0, *shape, generator)
-    randomization = sample_randomization(shape, device, generator)
+    randomization = sample_randomization(shape, device, generator, stiction=args.stiction)
     traces = closed_loop(policy, model, batch, randomization, args.horizon)
     terms = cost_terms(traces, weights)
     optimizer.zero_grad(set_to_none=True)

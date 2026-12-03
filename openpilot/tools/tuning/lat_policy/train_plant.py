@@ -30,13 +30,17 @@ FIELDS = ("u", "angle", "offset", "v", "a", "roll", "steer_ratio", "stiffness", 
 class Table:
   """The training table on the GPU with stratified window sampling."""
 
-  def __init__(self, path: str, device: torch.device, window: int):
+  def __init__(self, path: str, device: torch.device, window: int, branch_weights: dict[str, float] | None = None):
     data = np.load(path, allow_pickle=False)
     self.device = device
     self.window = window
     self.columns = {name: torch.from_numpy(data[name]).to(device) for name in FIELDS}
     self.routes = json.loads(str(data["routes_json"]))
     starts = {0: [], 1: [], 2: []}
+    route_factor = np.asarray([(branch_weights or {}).get(route["branch"], 1.0) for route in self.routes], dtype=np.float32)
+    row_factor = np.ones(len(data["u"]), dtype=np.float32)
+    for start, end, route in zip(data["run_start"], data["run_end"], data["run_route"], strict=True):
+      row_factor[start:end] = route_factor[route]
     y = data["y"]
     u = data["u"]
     activity = np.abs(np.diff(u, prepend=u[:1]))
@@ -53,6 +57,7 @@ class Table:
       self.starts[split] = torch.from_numpy(index).to(device)
       # Most driving is straight and quiet; draw turning and busy windows more often.
       weight = 1.0 + 3.0 * np.minimum(mean_abs_y[index] / 1.0, 1.5) + 3.0 * np.minimum(mean_activity[index] / 0.004, 1.5)
+      weight = weight * row_factor[index]
       self.weights[split] = torch.from_numpy(weight.astype(np.float32)).to(device)
     self.offsets = torch.arange(window, device=device)
 
@@ -115,13 +120,16 @@ def main() -> int:
   parser.add_argument("--steps", type=int, default=6000)
   parser.add_argument("--lr", type=float, default=2e-3)
   parser.add_argument("--seed", type=int, default=0)
+  parser.add_argument("--branch-weight", action="append", default=[], metavar="BRANCH=FACTOR",
+                      help="draw windows from this branch's routes FACTOR times as often, e.g. to favour drives under a new controller")
   args = parser.parse_args()
 
   device = torch.device("cuda")
   torch.manual_seed(args.seed)
   generator = torch.Generator(device=device).manual_seed(args.seed)
   window = args.burn_in + args.horizon + 1
-  table = Table(args.dataset, device, window)
+  branch_weights = {name: float(factor) for name, factor in (item.rsplit("=", 1) for item in args.branch_weight)}
+  table = Table(args.dataset, device, window, branch_weights)
   print(f"windows: train {len(table.starts[0])}, val {len(table.starts[1])}, test {len(table.starts[2])}", flush=True)
 
   model = plant.EnsemblePlant(args.members, args.hidden).to(device)

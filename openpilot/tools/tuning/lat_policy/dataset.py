@@ -122,7 +122,7 @@ def runs_of(mask: np.ndarray, minimum: int) -> list[tuple[int, int]]:
 
 def main() -> int:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--corpus", required=True)
+  parser.add_argument("--corpus", required=True, nargs="+", help="one or more per-route corpus directories")
   parser.add_argument("--output", required=True)
   args = parser.parse_args()
 
@@ -131,7 +131,7 @@ def main() -> int:
   routes = []
   cursor = 0
   total_rows = 0
-  for path in sorted(Path(args.corpus).glob("*.npz")):
+  for path in sorted(p for corpus in args.corpus for p in Path(corpus).glob("*.npz")):
     route = load_route(path)
     if route is None:
       continue

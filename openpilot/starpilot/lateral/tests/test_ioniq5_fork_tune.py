@@ -20,7 +20,11 @@ DT = 0.01
 def build(vehicle=CAR.HYUNDAI_IONIQ_5, mode=ControllerMode.STARPILOT):
   cp = interfaces[vehicle].get_non_essential_params(vehicle)
   ci = interfaces[vehicle](cp)
-  return cp, LatControlTorque(cp.as_reader(), ci, DT, controller_mode=mode)
+  controller = LatControlTorque(cp.as_reader(), ci, DT, controller_mode=mode, learned=True)
+  # Exercise the 20-inch fallback directly, including the parent PID it configured.
+  if vehicle == CAR.HYUNDAI_IONIQ_5 and mode == ControllerMode.STARPILOT:
+    controller.starpilot_extension.policy = controller.starpilot_extension.policy.base
+  return cp, controller
 
 
 def test_controller_uses_fork_factor_and_damping_gain():

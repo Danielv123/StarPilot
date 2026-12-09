@@ -25,7 +25,7 @@ LEARNED_CHOICE = 'Learned Controller'
 MODES = dict(zip(CHOICES, (ControllerMode.STANDARD, ControllerMode.STARPILOT), strict=True))
 MODES[LEARNED_CHOICE] = ControllerMode.STARPILOT
 LEARNED_GUIDANCE = (" Learned Controller steers with a torque law trained on this vehicle's recorded drives; " +
-                    "the StarPilot controller still steers at low speed and takes over if it fails.")
+                    "the 20-inch Ioniq 5 tune steers at low speed and takes over if the learned controller fails.")
 TUNING_GUIDANCE = ("StarPilot's torque controller can provide higher low-speed steering accuracy, but may require additional tuning. " +
                    "Join the StarPilot Discord and open a tuning request: https://firestar.link/discord")
 SETUP_ACTION = 'torque_prepare_firestar'

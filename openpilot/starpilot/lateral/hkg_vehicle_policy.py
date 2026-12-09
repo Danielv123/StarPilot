@@ -2,13 +2,14 @@ import numpy as np
 
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
-from openpilot.starpilot.lateral import hkg_vehicle_shaping as shaping
+from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.starpilot.lateral import hkg_vehicle_shaping as shaping, ioniq5_testing_shaping
 
 from openpilot.starpilot.lateral.hkg_torque_policy import HKGShapedTorquePolicy, supported_torque_cp
 from openpilot.starpilot.lateral.ioniq5_damping import Ioniq5Damping
 
 PROFILES = {
-  'ioniq_5': (frozenset((CAR.HYUNDAI_IONIQ_5,)), shaping.IONIQ_5_BASE_LAT_ACCEL_FACTOR_MULT),
+  'ioniq_5': (frozenset((CAR.HYUNDAI_IONIQ_5,)), ioniq5_testing_shaping.IONIQ_5_BASE_LAT_ACCEL_FACTOR_MULT),
   'ioniq_ev_old': (
     frozenset(
       (
@@ -63,11 +64,17 @@ def policy_for(cp):
 
 
 class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
-  def __init__(self, parent, cp):
+  def __init__(self, parent, cp, *, learned_base=False):
     self.profile = policy_for(cp)
     if self.profile is None:
       raise ValueError("Unsupported HKG vehicle torque profile")
     self.FACTOR_MULT = PROFILES[self.profile][1]
+    fork_tune = self.profile == 'ioniq_5' and learned_base
+    self.ioniq_5_shaping = shaping if fork_tune else ioniq5_testing_shaping
+    if fork_tune:
+      self.FACTOR_MULT = shaping.IONIQ_5_BASE_LAT_ACCEL_FACTOR_MULT
+    stock_ioniq5 = self.profile == 'ioniq_5' and not fork_tune
+    self.ioniq_5_hda2 = stock_ioniq5 and bool(cp.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
     self.canfd = bool(cp.flags & HyundaiFlags.CANFD)
     self.carnival_hev = cp.carFingerprint == CAR.KIA_CARNIVAL_HEV_4TH_GEN
     self.requested_curvature = 0.0
@@ -76,7 +83,9 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     self.hev_center_weight = 0.0
     self.ioniq_5_damping = None
     super().__init__(parent, cp)
-    if self.profile == 'ioniq_5':
+    hda1_camera = stock_ioniq5 and bool(cp.flags & HyundaiFlags.CANFD_CAMERA_SCC) and not self.ioniq_5_hda2
+    self.ioniq_5_hda1_ff = FirstOrderFilter(0.0, 0.20, self.dt, initialized=False) if hda1_camera else None
+    if fork_tune:
       # Light measured-response damping reduces unwind-to-center oscillation
       # without changing the feedforward turn profile.
       parent.pid._k_d = [[0], [shaping.IONIQ_5_DAMPING_GAIN]]
@@ -88,11 +97,26 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     self.requested_curvature = curvature
     self.future_lateral_accel = curvature * cs.vEgo ** 2
     self.steering_pressed = bool(cs.steeringPressed)
+    if self.ioniq_5_hda1_ff is not None:
+      if not active or self.steering_pressed or self.previous_pressed or cs.vEgo <= 12.0:
+        self.ioniq_5_hda1_ff.initialized = False
+      if active:
+        self.ioniq_5_hda1_ff.update(self.future_lateral_accel)
     return super().update(active, cs, vm, params, safety_limited, curvature, curvature_limited, delay)
 
   def feedforward_context(self, value, setpoint, jerk, measurement, speed):
     if self.profile == 'ioniq_5':
-      return value * shaping.get_ioniq_5_ff_scale(setpoint, jerk, speed) * shaping.get_ioniq_5_center_taper_scale(setpoint, speed)
+      if self.ioniq_5_hda1_ff is not None and speed > 12.0:
+        weight = min((speed - 12.0) / 4.0, 1.0)
+        correction = float(np.clip(self.ioniq_5_hda1_ff.x - self.future_lateral_accel, -0.24, 0.24))
+        value += weight * correction
+      ff_scale = self.ioniq_5_shaping.get_ioniq_5_ff_scale(setpoint, jerk, speed)
+      if (self.ioniq_5_hda2 and 17.0 < speed < 23.0 and 1.25 < abs(setpoint) < 2.65
+          and jerk != 0.0 and not (self.steering_pressed or self.previous_pressed)):
+        ramp_speed = float(np.interp(speed, [17.0, 18.5, 21.0, 23.0], [0.0, 1.0, 1.0, 0.0]))
+        tight_arc = float(np.interp(abs(setpoint), [1.25, 1.6, 2.25, 2.65], [0.0, 1.0, 1.0, 0.0]))
+        ff_scale += 0.25 * ramp_speed * tight_arc * (self.ioniq_5_shaping.get_ioniq_5_ff_scale(setpoint, 0.0, speed) - ff_scale)
+      return value * ff_scale * self.ioniq_5_shaping.get_ioniq_5_center_taper_scale(setpoint, speed)
     if self.profile == 'ioniq_ev_old':
       return value * shaping.get_ioniq_ev_old_ff_scale(setpoint, jerk, speed) * shaping.get_ioniq_ev_old_center_taper_scale(setpoint, speed)
     if self.profile == 'sonata':
@@ -112,9 +136,17 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
   def friction_context(self, setpoint, jerk, measurement, speed):
     base = shaping.get_hkg_canfd_base_friction_threshold(speed) if self.canfd else shaping.get_standard_friction_threshold(speed)
     if self.profile == 'ioniq_5':
-      return shaping.get_ioniq_5_friction_threshold(speed, setpoint, jerk), 1 + (
+      threshold = self.ioniq_5_shaping.get_ioniq_5_friction_threshold(speed, setpoint, jerk)
+      if self.ioniq_5_hda2 and speed > 27.0 and not (self.steering_pressed or self.previous_pressed):
+        highway = float(np.interp(speed, [27.0, 29.0], [0.0, 1.0]))
+        arc = float(np.interp(abs(setpoint), [0.45, 0.65, 1.25, 1.6], [0.0, 1.0, 1.0, 0.0]))
+        threshold += 0.18 * highway * arc
+        high_speed = float(np.interp(speed, (28., 30., 33., 36.), (0., 1., 1., 0.)))
+        shallow_arc = float(np.interp(abs(setpoint), (.35, .45, .70, .90), (0., 1., 1., 0.)))
+        threshold += .80 * high_speed * shallow_arc
+      return threshold, 1 + (
         shaping.get_ioniq_5_friction_scale(speed, setpoint, jerk) - 1
-      ) * shaping.get_ioniq_5_center_taper_scale(setpoint, speed)
+      ) * self.ioniq_5_shaping.get_ioniq_5_center_taper_scale(setpoint, speed)
     if self.profile == 'kia_niro_ev' and not self.steering_pressed:
       return shaping.get_kia_niro_ev_friction_threshold(speed, setpoint, jerk, self.future_lateral_accel), 1
     if self.profile == 'kia_niro_phev_2022':
@@ -150,7 +182,7 @@ class HKGVehicleTorquePolicy(HKGShapedTorquePolicy):
     return error * (1.0 - shaping.KIA_CARNIVAL_HEV_CENTER_ERROR_REDUCTION * self.hev_center_weight)
 
   def friction_jerk_gain(self):
-    if self.profile == 'ioniq_5':
+    if self.ioniq_5_damping is not None:
       return shaping.IONIQ_5_FRICTION_JERK_GAIN
     return super().friction_jerk_gain()
 

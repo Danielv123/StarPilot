@@ -113,6 +113,9 @@ def test_wiring_keeps_the_vehicle_policy_underneath():
   assert policy.ioniq_5_damping is policy.base.ioniq_5_damping
   _, ordinary = build(learned_policy=False)
   assert type(selected_policy(ordinary)) is HKGVehicleTorquePolicy
+  assert selected_policy(ordinary).FACTOR_MULT == 1.22
+  assert selected_policy(ordinary).ioniq_5_damping is None
+  assert policy.base.FACTOR_MULT == 1.36
   _, other = build(CAR.KIA_EV6)
   assert type(selected_policy(other)) is HKGVehicleTorquePolicy
   _, standard = build(mode=ControllerMode.STANDARD)
@@ -200,9 +203,10 @@ def test_a_driver_leading_a_turn_is_not_pushed_back():
     assert all(b >= a - 1e-9 for a, b in zip(pushed_back, pushed_back[1:], strict=False)), speed
 
 
-def test_low_speed_is_left_to_the_starpilot_policy():
+def test_low_speed_is_left_to_the_fork_fallback():
   cp, controller = build()
-  _, twin = build(learned_policy=False)
+  _, twin = build()
+  twin.starpilot_extension.policy = selected_policy(twin).base
   slow = drive(controller, cp, speed=2.0, curvature=0.02, frames=200)
   reference = drive(twin, cp, speed=2.0, curvature=0.02, frames=200)
   assert [steer for steer, _ in slow] == pytest.approx([steer for steer, _ in reference])
@@ -258,10 +262,8 @@ def test_disengaged_frames_reset_to_zero_torque():
 
 def test_a_failing_learned_law_hands_over_for_the_rest_of_the_drive():
   cp, controller = build()
-  _, twin = build(learned_policy=False)
   policy = selected_policy(controller)
   drive(controller, cp, speed=20.0, curvature=0.002, frames=50)
-  drive(twin, cp, speed=20.0, curvature=0.002, frames=50)
   policy.core.increment = lambda observation: float('nan')
   failed = drive(controller, cp, speed=20.0, curvature=0.002, frames=3)
   assert policy.failed

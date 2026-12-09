@@ -42,7 +42,7 @@ def create_extension(parent, cp, mode, selected, *, turn_assist=False, learned=F
   if selected in PROFILES:
     if policy_for(cp) != selected:
       raise ValueError('HKG torque selection does not match CarParams')
-    policy = HKGVehicleTorquePolicy(parent, cp)
+    policy = HKGVehicleTorquePolicy(parent, cp, learned_base=learned)
     if learned:
       policy = with_learned_policy(policy, parent, cp)
     return TorqueExtension(policy, parameter_factor=policy.FACTOR_MULT)

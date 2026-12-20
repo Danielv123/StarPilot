@@ -165,6 +165,7 @@ class HostRuntime:
     inside(self.cache, self.root / '.host_runtime')
     self.work = self.cache / 'worktree'
     self.venv = self.cache / 'venv'
+    self.javascript_venv = self.cache / 'javascript-venv'
     self.prefix = 'starpilot-dev-' + hashlib.sha256(str(self.cache).encode()).hexdigest()[:12]
     self.lock_fd = None
 
@@ -292,7 +293,7 @@ class HostRuntime:
     env = {key: value for key, value in os.environ.items() if key not in REMOVE_ENV}
     paths = [self.work, *(self.work / name for name in VENDORS)]
     env.update(PYTHONPATH=os.pathsep.join(map(str, paths)), PYTHONNOUSERSITE='1',
-               PATH=f'{self.venv}/bin' + os.pathsep + env.get('PATH', ''), VIRTUAL_ENV=str(self.venv),
+               PATH=os.pathsep.join((f'{self.venv}/bin', f'{self.javascript_venv}/bin', env.get('PATH', ''))), VIRTUAL_ENV=str(self.venv),
                BASEDIR=str(self.work), PWD=str(self.work), PARAMS_ROOT=str(inside(self.cache / 'params', self.cache)),
                OPENPILOT_PREFIX=self.prefix, SP_HOST_PREFIX=self.prefix,
                SP_HOST_PARAMS_ROOT=str(self.cache / 'params'), SP_HOST_RUNTIME='1',
@@ -319,6 +320,10 @@ class HostRuntime:
     env = self.environment()
     env.update(UV_PROJECT_ENVIRONMENT=str(self.venv), UV_PYTHON='3.12')
     run([uv, 'sync', '--frozen', '--extra', 'tools', '--extra', 'testing', '--extra', 'dev', '--extra', 'safety'], cwd=self.work, env=env)
+    # Keep the Node test binary outside the Python dependency footprint budget.
+    javascript = inside(self.javascript_venv, self.cache)
+    run([uv, 'sync', '--frozen', '--only-group', 'javascript'], cwd=self.work,
+        env=dict(env, UV_PROJECT_ENVIRONMENT=str(javascript), VIRTUAL_ENV=str(javascript)))
     link = self.work / '.venv'
     if link.is_symlink():
       if link.resolve() != self.venv.resolve():
@@ -330,7 +335,7 @@ class HostRuntime:
 
   def build(self, command, jobs):
     params = 'openpilot/common/libparams_c' + ('.dylib' if self.system == 'Darwin' else '.so')
-    targets = ['openpilot/starpilot/ui/native/_raylib_extra.so', params, 'msgq_repo/msgq/_ipc.so', 'msgq_repo/msgq/visionipc/_visionipc.so']
+    targets = ['openpilot/starpilot/ui/native/_raylib_extra.so', 'openpilot/starpilot/ui/native/_ribbon.so', params, 'msgq_repo/msgq/_ipc.so', 'msgq_repo/msgq/visionipc/_visionipc.so']
     if command in ('c3', 'c4', 'onroad', 'galaxy', 'python', 'pytest', 'shell'):
       targets += ['rednose_repo/rednose/helpers/ekf_sym_pyx.so', 'openpilot/selfdrive/locationd',
                   'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/acados_ocp_solver_pyx.so']

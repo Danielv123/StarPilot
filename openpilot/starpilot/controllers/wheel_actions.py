@@ -10,12 +10,15 @@ from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.conditional_mode.ui_action import fresh_service
 
 
+RETIRED_MODE_ACTION = 5
+SCREEN_OFF_ACTION = 15
 ACTIONS = {
   "Off": 0, "Cycle personality": 1, "Force coast": 2, "Pause steering": 3, "Pause longitudinal": 4,
-  "Experimental override": 5, "Traffic mode": 6, "Switchback Mode": 7, "Bookmark": 8,
+  "Traffic mode": 6, "Switchback Mode": 7, "Bookmark": 8,
   "Toggle AOL": 9, "Adopt speed limit": 10, "Quick Select 1": 11, "Quick Select 2": 12,
-  "Quick Select 3": 13, "Pulse and glide": 14,
+  "Quick Select 3": 13, "Pulse and glide": 14, "Toggle Screen Off": SCREEN_OFF_ACTION,
 }
+ACTION_VALUES = frozenset(str(value).encode() for value in (*ACTIONS.values(), RETIRED_MODE_ACTION))
 KEYS = ("LKASButtonControl", "MainCruiseButtonControl", "DistanceButtonControl", "LongDistanceButtonControl",
         "VeryLongDistanceButtonControl", "CancelButtonControl", "LongCancelButtonControl", "VeryLongCancelButtonControl",
         "ModeButtonControl", "LongModeButtonControl", "VeryLongModeButtonControl", "StarButtonControl",
@@ -23,8 +26,8 @@ KEYS = ("LKASButtonControl", "MainCruiseButtonControl", "DistanceButtonControl",
 PADDLE_KEY = "LeftPaddleButtonControl"
 LIFETIME_NS = 250_000_000
 SESSION = re.compile(r"[0-9a-f]{32}\Z")
-DELIVERED_ACTIONS = frozenset((1, 2, 5, 6, 7, 8, 10, 11, 12, 13, 14))
-DEFAULTS = {"DistanceButtonControl": 1, "LongDistanceButtonControl": 5, "VeryLongDistanceButtonControl": 6}
+DELIVERED_ACTIONS = frozenset((1, 2, 6, 7, 8, 10, 11, 12, 13, 14, SCREEN_OFF_ACTION))
+DEFAULTS = {"DistanceButtonControl": 1, "VeryLongDistanceButtonControl": 6}
 BUTTON_KEYS = {
   Button.LKAS: (KEYS[0],), Button.DISTANCE: KEYS[2:5], Button.MODE: KEYS[8:11], Button.CUSTOM: KEYS[11:14],
 }
@@ -45,7 +48,7 @@ def button_reported(cp, key):
   brand = cp.brand
   if key not in KEYS[:8]:
     return True  # Physical media rows have their separate receiver contract.
-  if brand in ('body', 'byd', 'mg', 'mock', 'psa', 'rivian', 'subaru'):
+  if brand in ('body', 'byd', 'leapmotor', 'mg', 'mock', 'psa', 'rivian', 'subaru'):
     return False
   if brand == 'toyota':
     from opendbc.car.toyota import legacy_advert_filter, camera_2aa_filter
@@ -72,13 +75,15 @@ def button_reported(cp, key):
     if brand == 'gm':
       from opendbc.car.gm.values import is_volt_flashed_profile
       return is_volt_flashed_profile(cp)
-    if brand in ('chrysler', 'mazda', 'nissan', 'volkswagen', 'volvo'):
+    if brand == 'volvo':
+      return cp.carFingerprint == 'VOLVO_V60'
+    if brand in ('chrysler', 'mazda', 'nissan', 'volkswagen'):
       return False
     if brand == 'hyundai':
       from opendbc.car.hyundai.values import CAR, HyundaiFlags, is_blended
       return bool(cp.flags & (HyundaiFlags.CANFD | HyundaiFlags.HAS_LDA_BUTTON) or
                   cp.carFingerprint == CAR.HYUNDAI_ELANTRA_HEV_2024 or is_blended(cp))
-  if key == 'MainCruiseButtonControl' and brand in ('chrysler', 'ford', 'mazda', 'nissan', 'volkswagen'):
+  if key == 'MainCruiseButtonControl' and (brand in ('chrysler', 'ford', 'mazda', 'nissan', 'volkswagen') or cp.carFingerprint == 'VOLVO_V60'):
     return False
   if key in KEYS[5:8]:
     if brand in ('chrysler', 'nissan'):
@@ -89,6 +94,14 @@ def button_reported(cp, key):
       from opendbc.car.mazda.stock_aol import qualified
       return qualified(cp, marked_only=True)
   return True
+
+
+FACTORY_CRUISE_KEYS = (KEYS[1], *KEYS[5:8])
+
+
+def factory_button_adopt_allowed(cp, key):
+  from opendbc.car.hyundai.canfd_stock_aol import stock_slc_selected
+  return key not in FACTORY_CRUISE_KEYS or not stock_slc_selected(cp)
 
 
 def paddle_bookmark_available(params, cp):
@@ -117,9 +130,10 @@ def capture(params):
   result = {}
   for key in KEYS:
     raw, readable = read_saved(params, key, 8)
-    if not readable or raw is not None and raw not in tuple(str(value).encode() for value in range(15)):
+    if not readable or raw is not None and raw not in ACTION_VALUES:
       return None
-    result[key] = int(raw) if raw is not None else DEFAULTS.get(key, 0)
+    action = int(raw) if raw is not None else DEFAULTS.get(key, 0)
+    result[key] = 0 if action == RETIRED_MODE_ACTION else action
   return result
 
 
@@ -183,12 +197,13 @@ class WheelPublisher:
     return changed or bool(media.samples and held)
 
   def observe(self, params, cp, state, *, now_ns, drive_id, media=None, blocked_keys=frozenset()):
+    buttons = state.buttonEvents
     self.suppress_distance_release = any(event.type == structs.CarState.ButtonEvent.Type.gapAdjustCruise and not event.pressed
-                                         for event in state.buttonEvents)
+                                         for event in buttons)
     # Repeated neutral packets are not button edges. Keep held-input audits,
     # periodic held-input audits, and the final read before emitted commands below.
     media_edge = self.media_audit_needed(media)
-    edge = bool(state.buttonEvents) or media_edge
+    edge = bool(buttons) or media_edge
     held = self.paddle_held or any(tracker.distance_held or tracker.media_held is not None
                                     for tracker in (self.tracker, self.cancel_tracker, self.main_tracker))
     audit = self.mapping is None or drive_id != self.drive or edge or held and now_ns - self.checked_ns >= 1_000_000_000
@@ -214,7 +229,7 @@ class WheelPublisher:
       self.paddle_held = self.paddle_armed = False
       self.drive, self.mapping = drive_id, mapping
     gestures = [(key_for(gesture), gesture) for gesture in self.tracker.observe(
-      state, media if ioniq6_media_eligible(cp) else None)]
+      state, media if media is not None and ioniq6_media_eligible(cp) else None)]
     for tracker, source, keys in ((self.cancel_tracker, structs.CarState.ButtonEvent.Type.cancel, KEYS[5:8]),
                                    (self.main_tracker, structs.CarState.ButtonEvent.Type.mainCruise, KEYS[1:2])):
       if source == structs.CarState.ButtonEvent.Type.cancel and cp.brand == 'gm':
@@ -224,21 +239,25 @@ class WheelPublisher:
           continue
       if not any(mapping[key] in DELIVERED_ACTIONS for key in keys):
         continue
-      copy = structs.CarState(canValid=state.canValid, canTimeout=state.canTimeout)
-      copy.buttonEvents = [structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.gapAdjustCruise,
-                                                      pressed=event.pressed)
-                           for event in state.buttonEvents if event.type == source]
-      for gesture in tracker.observe(copy.as_reader()):
+      # Even without edges the tracker must count held frames and observe neutral.
+      sample = state
+      if buttons:
+        copy = structs.CarState(canValid=state.canValid, canTimeout=state.canTimeout)
+        copy.buttonEvents = [structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.gapAdjustCruise,
+                                                         pressed=event.pressed)
+                             for event in buttons if event.type == source]
+        sample = copy.as_reader()
+      for gesture in tracker.observe(sample):
         index = (Press.SHORT, Press.LONG, Press.VERY_LONG).index(gesture.press)
         if index < len(keys):
           gestures.append((keys[index], gesture))
     paddle_commands = []
-    paddle_edge = any(event.type == structs.CarState.ButtonEvent.Type.altButton2 for event in state.buttonEvents)
+    paddle_edge = any(event.type == structs.CarState.ButtonEvent.Type.altButton2 for event in buttons)
     paddle_allowed = ((self.paddle_held or paddle_edge) and mapping[PADDLE_KEY] == 8 and PADDLE_KEY not in blocked_keys and
                       paddle_bookmark_available(params, cp) and read_saved(params, PADDLE_KEY, 8) == (b"8", True))
     # Audit every held sample, so enabling pause even briefly cancels this press.
     self.paddle_armed &= paddle_allowed
-    for event in state.buttonEvents:
+    for event in buttons:
       if event.type != structs.CarState.ButtonEvent.Type.altButton2:
         continue
       if event.pressed:
@@ -251,7 +270,8 @@ class WheelPublisher:
         self.paddle_held = self.paddle_armed = False
     commands = [(key, mapping[key]) for key, _ in gestures if key is not None and key not in blocked_keys and
                 key not in self.axis_keys and button_reported(cp, key) and mapping[key] in DELIVERED_ACTIONS and
-                (key != "MainCruiseButtonControl" or mapping[key] == 10)]
+                (key != KEYS[1] or mapping[key] == 10) and
+                (mapping[key] != 10 or factory_button_adopt_allowed(cp, key))]
     commands.extend(paddle_commands)
     if commands and not audit:
       current = capture(params)
@@ -297,7 +317,7 @@ class WheelConsumer:
     self.sequence = 0
     self.last_heartbeat = 0
 
-  def accept(self, event, params, cp, sm, *, now_ns):
+  def accept(self, event, params, cp, sm, *, now_ns, consume=True):
     try:
       if not event.valid or str(event.slcCruiseEvent.kind) != "wheelAction" or not eligible(cp):
         return None
@@ -328,7 +348,8 @@ class WheelConsumer:
       if action == 0:
         if key:
           return None
-      elif key not in KEYS or action not in DELIVERED_ACTIONS or not button_reported(cp, key):
+      elif (key not in KEYS or action not in DELIVERED_ACTIONS or not button_reported(cp, key) or
+            action == 10 and not factory_button_adopt_allowed(cp, key)):
         return None
       elif key == PADDLE_KEY and (action != 8 or not paddle_bookmark_available(params, cp)):
         return None
@@ -336,16 +357,17 @@ class WheelConsumer:
         mapping = capture(params)
         if mapping is None or mapping[key] != action:
           return None
-      if session != self.session:
-        if self.session is not None:
-          if len(self.retired) >= 8:
-            return None
-          self.retired.add(self.session)
-        self.session, self.sequence = session, 0
-      if wire.sequence <= self.sequence:
+      if session != self.session and self.session is not None and len(self.retired) >= 8:
         return None
-      self.sequence = int(wire.sequence)
-      self.last_heartbeat = observed
-      return WheelCommand(session, self.sequence, observed, drive, source, key, action)
+      if wire.sequence <= (self.sequence if session == self.session else 0):
+        return None
+      if consume:
+        if session != self.session:
+          if self.session is not None:
+            self.retired.add(self.session)
+          self.session = session
+        self.sequence = int(wire.sequence)
+        self.last_heartbeat = observed
+      return WheelCommand(session, int(wire.sequence), observed, drive, source, key, action)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
       return None

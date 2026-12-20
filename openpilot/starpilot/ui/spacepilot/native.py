@@ -10,6 +10,7 @@ from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 from openpilot.selfdrive.ui.ui_state import device, ui_state
+from openpilot.starpilot.ui.brand import DISPLAY_VERSION
 from openpilot.starpilot.ui.spacepilot.guard import ParkGate, Witness, read_offroad_witness, read_witness, sample_clocks
 from openpilot.starpilot.ui.spacepilot.session import GameSession, Stage
 from openpilot.starpilot.ui.spacepilot.ignition import IgnitionReturn
@@ -158,7 +159,7 @@ class SpacePilotPage(Widget):
   def _in_exit(self, pos: MousePos) -> bool:
     x, y, w, h = EXIT
     rect = canvas_rect(self.rect)
-    return bool(rl.check_collision_point_rec(pos, rl.Rectangle(rect.x + x * rect.width / 1072,
+    return bool(rl.check_collision_point_rec(rl.Vector2(pos.x, pos.y), rl.Rectangle(rect.x + x * rect.width / 1072,
                 rect.y + y * rect.height / 480, w * rect.width / 1072, h * rect.height / 480)))
 
   def _handle_mouse_press(self, pos: MousePos) -> None:
@@ -202,7 +203,7 @@ class SpacePilotPage(Widget):
 class VersionButton(BigButton):
   """Hidden gesture lives on the version number, using native touch cancellation."""
   def __init__(self, on_unsafe: Callable[[], None]):
-    super().__init__('version', ui_state.params.get('Version') or 'N/A')
+    super().__init__('version', DISPLAY_VERSION)
     self.on_unsafe = on_unsafe
     self.taps = FiveTaps()
     self.gate = ParkGate()
@@ -237,14 +238,14 @@ class VersionButton(BigButton):
       self.press = None
       self.completed = None
     for event in gui_app.mouse_events:
-      if event.slot == 0 and event.left_pressed and not rl.check_collision_point_rec(event.pos, self._sub_label.rect):
+      if event.slot == 0 and event.left_pressed and not rl.check_collision_point_rec(rl.Vector2(event.pos.x, event.pos.y), self._sub_label.rect):
         self.taps.reset()
     super()._process_mouse_events()
 
   def _handle_mouse_event(self, mouse_event: MouseEvent) -> None:
     event = mouse_event
     if event.left_pressed:
-      self.press = event if rl.check_collision_point_rec(event.pos, self._sub_label.rect) else None
+      self.press = event if rl.check_collision_point_rec(rl.Vector2(event.pos.x, event.pos.y), self._sub_label.rect) else None
       self.completed = None
     elif self.press is not None:
       if (not 0 <= event.t - self.press.t <= .45 or
@@ -252,7 +253,7 @@ class VersionButton(BigButton):
         self.press = None
         self.taps.reset()
       elif event.left_released:
-        self.completed = event.t if rl.check_collision_point_rec(event.pos, self._sub_label.rect) else None
+        self.completed = event.t if rl.check_collision_point_rec(rl.Vector2(event.pos.x, event.pos.y), self._sub_label.rect) else None
         self.press = None
 
   def _handle_mouse_release(self, pos: MousePos) -> None:

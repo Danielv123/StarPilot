@@ -79,7 +79,7 @@ def api(tmp_path):
       self.stop_error = False
       self.stop_completes = True
     def call(self, command, **kwargs):
-      assert command in ('status', 'stop') or self.verifier.valid(kwargs['source'])
+      assert command in ('status', 'stop') or (self.verifier is not None and self.verifier.valid(kwargs['source']))
       self.calls.append((command, dict(kwargs)))
       if command == 'status':
         return {'status': {'receiver_address': self.receiver, 'receiver_name': 'My car', 'state': 'streaming' if self.running else 'idle',
@@ -325,6 +325,9 @@ def test_pairing_source_is_minted_only_for_authenticated_parked_session_and_revo
   assert code == 200 and result == {'pairing': True, 'seconds': 180}
   source = next(kwargs['source'] for command, kwargs in client.calls if command == 'prepare_pairing')
   assert source not in json.dumps(result) and client.verifier.valid(source)
+  assert request('POST', '/api/starport/pairing', '{"target": "phone"}', cookie=cookie, content_type='application/json')[0] == 400
+  assert request('POST', '/api/starport/pairing', '{"target": "car"}', cookie=cookie, content_type='application/json')[0] == 200
+  assert [kwargs.get('target') for command, kwargs in client.calls if command == 'prepare_pairing'][-1] == 'car'
   assert request('POST', '/api/auth/logout', '{}', cookie=cookie, content_type='application/json')[0] == 200
   assert not client.verifier.valid(source)
 

@@ -124,7 +124,7 @@ msgstr "CONECTAR"
 
 #: openpilot/system/ui/widgets/network.py
 msgid "CONNECTING..."
-msgstr "CONECTAR"
+msgstr "CONECTANDO..."
 
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Cabin Camera"
@@ -139,7 +139,7 @@ msgstr "Cancelar"
 
 #: openpilot/system/ui/widgets/network.py
 msgid "Cellular Metered"
-msgstr "Medición celular"
+msgstr "Red celular medida"
 
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Change Language"
@@ -151,7 +151,7 @@ msgstr " Cambiar esta configuración reiniciará openpilot si el coche está enc
 
 #: openpilot/selfdrive/ui/widgets/pairing_dialog.py
 msgid "Click \"add new device\" and scan the QR code on the right"
-msgstr "Haz clic en \"añadir nuevo dispositivo\" y escanea el código QR de la derecha"
+msgstr "Haz clic en \"add new device\" y escanea el código QR de la derecha"
 
 #: openpilot/selfdrive/ui/widgets/offroad_alerts.py
 msgid "Close"
@@ -300,7 +300,7 @@ msgstr "El modo experimental no está disponible actualmente en este coche, ya q
 
 #: openpilot/system/ui/widgets/network.py
 msgid "FORGETTING..."
-msgstr "OLVIDAR..."
+msgstr "OLVIDANDO..."
 
 #: openpilot/selfdrive/ui/widgets/setup.py
 msgid "Finish Setup"
@@ -2240,9 +2240,9 @@ msgstr "Asigna la acción realizada por {}."
 msgid "Assists automatic resume from a cruise-controlled stop when fresh lead and stopping information allow it."
 msgstr "Ayuda a reanudar automáticamente desde una parada controlada por el control de crucero cuando la información reciente del vehículo precedente y de parada lo permite."
 
-#: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Assists lead departure and standstill hold with factory ACC. Applies after the next startup."
-msgstr "Ayuda con la salida del vehículo precedente y la retención en parado con ACC de fábrica. Se aplica después del próximo arranque."
+#: openpilot/starpilot/ui/vehicle_feature_rows.py
+msgid "Helps factory ACC hold at a standstill. Factory ACC handles resuming. Applies after the next startup."
+msgstr "Ayuda al control de crucero adaptativo de fábrica a mantener el vehículo detenido. El sistema de fábrica gestiona la reanudación. Se aplica tras el próximo arranque."
 
 #: openpilot/starpilot/galaxy/web/js/logs.js
 #: openpilot/starpilot/galaxy/web/js/sentry.js
@@ -2677,12 +2677,12 @@ msgid "Button test shows input without running its action."
 msgstr "La prueba de botones muestra la entrada sin ejecutar su acción."
 
 #: openpilot/starpilot/ui/appearance_owner.py
-msgid "C4 amber signal border"
-msgstr "Borde ámbar del intermitente C4"
-
-#: openpilot/starpilot/ui/appearance_owner.py
 msgid "C4 red blind-spot border"
 msgstr "Borde rojo del ángulo muerto C4"
+
+#: openpilot/starpilot/ui/appearance_owner.py
+msgid "C4 turn signal animation"
+msgstr "Animación del intermitente del C4"
 
 #: openpilot/starpilot/galaxy/web/js/spotify.js
 #: openpilot/starpilot/galaxy/web/js/starport.js
@@ -3408,8 +3408,8 @@ msgid "Chooses the camera view shown on the driving screen."
 msgstr "Elige la vista de cámara que se muestra en la pantalla de conducción."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the first source checked for a fresh speed limit."
-msgstr "Elige la primera fuente que se consulta para obtener un límite de velocidad reciente."
+msgid "Chooses where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "Elige de dónde obtiene SLC los límites de velocidad. SLC siempre usa el límite más reciente de cualquier fuente. Si llegan dos a la vez, gana esta."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the native Ford steering controller or the supported BluePilot angle controller."
@@ -3420,8 +3420,8 @@ msgid "Chooses the sounds used for driving alerts and chimes."
 msgstr "Elige los sonidos de las alertas y avisos de conducción."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the source used when the primary source has no fresh speed limit."
-msgstr "Elige la fuente usada cuando la principal no tiene un límite de velocidad reciente."
+msgid "Chooses a second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "Elige una segunda fuente de límites de velocidad para SLC. Sus nuevos límites se usan igual que los de la fuente principal. Con Desactivado deja de usarse."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the stock steering controller or the vehicle-specific StarPilot controller."
@@ -9178,8 +9178,8 @@ msgid "Plots & Analysis"
 msgstr "Gráficos y análisis"
 
 #: openpilot/starpilot/galaxy/web/js/models.js
-msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's RDFv4."
-msgstr "Los modelos Polaris no están creados ni respaldados por comma. Son ajustes de RDFv4 de comma realizados por la comunidad."
+msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's driving models."
+msgstr "Los modelos Polaris no están creados ni respaldados por comma. Son ajustes de los modelos de conducción de comma realizados por la comunidad."
 
 #: openpilot/starpilot/galaxy/web/js/plots.js
 msgid "Poor"
@@ -14551,8 +14551,8 @@ msgid "Use this code on the device:"
 msgstr "Usa este código en el dispositivo:"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source when the primary source is unavailable"
-msgstr "Usar esta fuente cuando la principal no esté disponible"
+msgid "A second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "Una segunda fuente de límites de velocidad para SLC. Sus nuevos límites se usan igual que los de la fuente principal. Con Desactivado deja de usarse."
 
 #: openpilot/starpilot/ui/torque_feature.py
 msgid "Use vehicle values for this model"
@@ -19600,8 +19600,8 @@ msgid "show speed limits"
 msgstr "mostrar límites de velocidad"
 
 #: openpilot/starpilot/ui/appearance_compact.py
-msgid "shown above the lead marker"
-msgstr "se muestra sobre el marcador del precedente"
+msgid "shown below the lead line"
+msgstr "se muestra bajo la línea del precedente"
 
 #: openpilot/starpilot/ui/onroad_customization.py
 msgid "side camera"
@@ -23120,8 +23120,8 @@ msgid "Upper boundary excluded; displayed ranges rounded to whole speeds. Unsafe
 msgstr "Límite superior excluido; los intervalos mostrados se redondean a velocidades enteras. Las reducciones inseguras usan el límite sin ajustar"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source first; try the secondary source when it is unavailable"
-msgstr "Usa esta fuente primero; prueba la secundaria cuando no esté disponible"
+msgid "Where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "De dónde obtiene SLC los límites de velocidad. SLC siempre usa el límite más reciente de cualquier fuente. Si llegan dos a la vez, gana esta."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Use vision-only adaptive cruise control instead of radar-assisted lead detection. Requires StarPilot longitudinal control. Applies next drive; radar faults and safety checks remain active."
@@ -23490,3 +23490,208 @@ msgstr "Mejora la detención en los semáforos y permite detenerse automáticame
 msgid "Enhanced Stops"
 msgstr "Paradas mejoradas"
 
+msgid "Blind Spot Camera & Preview"
+msgstr "Cámara de punto ciego y vista previa"
+
+msgid "Blind Spot Camera & Preview saved settings"
+msgstr "Ajustes guardados de la cámara de punto ciego y la vista previa"
+
+msgid "Setup & Settings"
+msgstr "Configuración y ajustes"
+
+msgid "Show onroad · Big & Small UI"
+msgstr "Mostrar durante la conducción · Interfaz grande y pequeña"
+
+msgid "Speed & longitudinal"
+msgstr "Velocidad y control longitudinal"
+
+msgid "Spotify & Phone Audio"
+msgstr "Spotify y audio del teléfono"
+
+msgid "Steering & Torque"
+msgstr "Dirección y par"
+
+msgid "Steering & buttons"
+msgstr "Dirección y botones"
+
+msgid "Storage & Account"
+msgstr "Almacenamiento y cuenta"
+
+msgid "End to End"
+msgstr "De extremo a extremo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor Type"
+msgstr "Tipo de donante del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S pre-facelift"
+msgstr "Model S antes del facelift"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S facelift"
+msgstr "Model S con facelift"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model X"
+msgstr "Model X"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor EPAS Type"
+msgstr "Tipo de EPAS del donante del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor VIN"
+msgstr "VIN del donante del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read Radar VIN"
+msgstr "Leer el VIN del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "READ"
+msgstr "LEER"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Ignore Radar Hardware Fault"
+msgstr "Ignorar fallo de hardware del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Reading"
+msgstr "Leyendo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Saved: applies after restart"
+msgstr "Guardado: se aplica tras reiniciar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Disengage first"
+msgstr "Desactiva primero"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Shift to Park to read"
+msgstr "Cambia a P para leer"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No answer from the radar"
+msgstr "Sin respuesta del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read failed"
+msgstr "Error de lectura"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for the next car start"
+msgstr "Esperando al próximo arranque del coche"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Requested"
+msgstr "Solicitado"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "17 letters and digits. Leave empty for a radar from this car."
+msgstr "17 letras y dígitos. Déjalo vacío si el radar es de este coche."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "That is not a VIN. Enter 17 letters and digits, or leave it empty."
+msgstr "Eso no es un VIN. Introduce 17 letras y dígitos, o déjalo vacío."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Turn the car off to change the donor VIN."
+msgstr "Apaga el coche para cambiar el VIN del donante."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read the VIN stored in the radar? Keep the car on and parked; engaging stops the read."
+msgstr "¿Leer el VIN guardado en el radar? Mantén el coche encendido y aparcado; activar detiene la lectura."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read"
+msgstr "Leer"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for gateway"
+msgstr "Esperando al gateway"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Fault"
+msgstr "Fallo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Frozen"
+msgstr "Congelado"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "CAN error"
+msgstr "Error de CAN"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejected"
+msgstr "Rechazado"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "SGU fault"
+msgstr "Fallo de SGU"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks"
+msgstr "Sin objetivos"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Live Radar"
+msgstr "Radar en vivo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read-only. openpilot keeps running."
+msgstr "Solo lectura. openpilot sigue funcionando."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Align"
+msgstr "Alinear"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "All tracks"
+msgstr "Todos los objetivos"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Alignment area"
+msgstr "Zona de alineación"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No radar tracks"
+msgstr "Sin objetivos del radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks in the alignment area"
+msgstr "Sin objetivos en la zona de alineación"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejects"
+msgstr "Rechazos"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Car config"
+msgstr "Configuración del coche"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Lamps"
+msgstr "Indicadores"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Data"
+msgstr "Datos"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "HW fault"
+msgstr "Fallo de HW"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Sensor dirty"
+msgstr "Sensor sucio"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Tracks"
+msgstr "Objetivos"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Age"
+msgstr "Antigüedad"

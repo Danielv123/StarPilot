@@ -3,7 +3,7 @@ from openpilot.selfdrive.ui.mici.layouts.settings.network.esim_ui import EsimUI
 from openpilot.selfdrive.ui.mici.layouts.settings.network.wifi_ui import WifiUIMici
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl, BigToggle
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import ProjectionPrimeState, ui_state, live_params
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.cellular_manager import CellularManager
 from openpilot.system.ui.lib.wifi_manager import WifiManager, Network, MeteredType
@@ -40,8 +40,9 @@ class NetworkLayoutMici(NavScroller):
 
     def tethering_password_clicked():
       tethering_password = self._wifi_manager.tethering_password
+      # WPA2 passphrases are 8 to 63 characters, NetworkManager rejects anything else
       dlg = BigInputDialog("enter password...", tethering_password, minimum_length=8,
-                           confirm_callback=tethering_password_callback)
+                           confirm_callback=tethering_password_callback, text_validator=lambda text: len(text) <= 63)
       gui_app.push_widget(dlg)
 
     txt_tethering = gui_app.texture("icons_mici/settings/network/tethering.png", 64, 54)
@@ -63,6 +64,9 @@ class NetworkLayoutMici(NavScroller):
     self._network_metered_btn = BigMultiToggle("network usage", ["default", "metered", "unmetered"], select_callback=network_metered_callback,
                                                description="Metered prevents large uploads on this Wi-Fi connection. Default uses the network's detected " +
                                                            "setting.")
+    self._tethering_toggle_btn.disabled_reason = "Wait for the hotspot change to finish."
+    self._tethering_password_btn.disabled_reason = "Wait for the hotspot change to finish."
+    self._network_metered_btn.disabled_reason = "Turn off the hotspot and connect to Wi-Fi to change metering."
     self._network_metered_btn.set_enabled(False)
 
     self._wifi_button = WifiNetworkButton(self._wifi_manager)
@@ -72,7 +76,7 @@ class NetworkLayoutMici(NavScroller):
     self._cellular_manager = CellularManager()
     self._esim_ui = EsimUI(
       self._cellular_manager,
-      lambda: not ui_state.prime_state.is_full_prime(),
+      self._show_cell_settings,
     )
     self._esim_button = EsimNetworkButton(self._cellular_manager)
     self._esim_button.set_click_callback(lambda: gui_app.push_widget(self._esim_ui))
@@ -103,10 +107,15 @@ class NetworkLayoutMici(NavScroller):
       # */
     ])
 
+  @staticmethod
+  def _show_cell_settings() -> bool:
+    state = ui_state.prime_state
+    return not isinstance(state, ProjectionPrimeState) and not state.is_full_prime()
+
   def _update_state(self):
     super()._update_state()
 
-    show_cell_settings = not ui_state.prime_state.is_full_prime()
+    show_cell_settings = self._show_cell_settings()
     self._wifi_manager.set_ipv4_forward(show_cell_settings)
     self._roaming_btn.set_visible(show_cell_settings)
     self._apn_btn.set_visible(show_cell_settings)
@@ -131,9 +140,9 @@ class NetworkLayoutMici(NavScroller):
     def update_apn(apn: str):
       apn = apn.strip()
       if apn == "":
-        ui_state.params.remove("GsmApn")
+        live_params(ui_state.params).remove("GsmApn")
       else:
-        ui_state.params.put("GsmApn", apn)
+        live_params(ui_state.params).put("GsmApn", apn)
 
     current_apn = ui_state.params.get("GsmApn") or ""
     dlg = BigInputDialog("enter APN...", current_apn, minimum_length=0, confirm_callback=update_apn)

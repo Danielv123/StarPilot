@@ -2,6 +2,7 @@ import math
 
 import numpy as np
 
+from openpilot.cereal import messaging
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.highway_correction_gain import KEY, HighwayCorrectionGain, predicted_lateral_accels, read_gain
 
@@ -119,6 +120,28 @@ def test_bypass_fades_without_steps():
   assert np.max(np.abs(np.diff(out))) < 1.5 * max_raw_step
 
 
+def test_limit_pauses_smoothing_until_the_actuator_delay_clears():
+  hcg = HighwayCorrectionGain()
+  _run(hcg, _weave(seconds=5.0), gain=0.5)
+  assert hcg.weight == 1.0
+  raw = 0.04 / _V_HWY ** 2
+  delay = 0.3
+  assert hcg.update(raw, _V_HWY, True, 0.5, False, steering_limited=True, actuator_delay_s=delay) == raw
+  for _ in range(round(delay / DT_CTRL)):
+    assert hcg.update(raw, _V_HWY, True, 0.5, False, actuator_delay_s=delay) == raw
+  weights = []
+  for _ in range(41):
+    hcg.update(raw, _V_HWY, True, 0.5, False, actuator_delay_s=delay)
+    weights.append(hcg.weight)
+  assert 0.4 < weights[20] < 0.6
+  assert weights[-1] == 1.0
+  assert np.max(np.diff(weights)) < 0.026
+
+  assert hcg.update(raw, _V_HWY, True, 0.5, False, steering_limited=True, actuator_delay_s=delay) == raw
+  for _ in range(100):
+    assert hcg.update(raw, _V_HWY, True, 0.5, False, actuator_delay_s=math.nan) == raw
+
+
 def test_active_from_40_mph():
   v = 40.0 * 0.44704
   raw = _weave(v_ego=v)
@@ -144,6 +167,26 @@ def test_gain_is_clamped():
   low = _run(HighwayCorrectionGain(), raw, gain=0.0)
   floor = _run(HighwayCorrectionGain(), raw, gain=0.1)
   np.testing.assert_allclose(low, floor, rtol=0, atol=1e-15)
+
+
+def test_prediction_reuses_only_the_same_model_packet():
+  hcg = HighwayCorrectionGain()
+
+  def packet(yaw_rate):
+    msg = messaging.new_message('modelV2')
+    msg.modelV2.position.t = [0., 2.]
+    msg.modelV2.velocity.x = [30., 30.]
+    msg.modelV2.orientationRate.z = [yaw_rate, yaw_rate]
+    return msg.as_reader().modelV2
+
+  first = packet(0.03125)
+  second = packet(0.0625)
+  predicted = hcg.predict(first)
+  assert predicted == (0.9375, 0.9375)
+  hcg.reset()
+  assert hcg.predict(first) is predicted
+  assert hcg.predict(second) == (1.875, 1.875)
+  assert hcg.predict(messaging.new_message('modelV2').as_reader().modelV2) is None
 
 
 def test_predicted_lateral_accels():
@@ -225,3 +268,51 @@ def test_smoothing_capability_independent_of_controller_type():
     # curvature command before any controller consumes it.
     np.testing.assert_array_equal(_run(HighwayCorrectionGain(), raw, gain=1.), raw)
     assert np.max(np.abs(_run(HighwayCorrectionGain(), raw, gain=.37)[-1000:])) < np.max(np.abs(raw[-1000:]))
+
+
+def test_hkg_gen5w_hda2_torque_default_and_saved_value(tmp_path):
+  from opendbc.car import structs
+  from opendbc.car.hyundai.values import CAR, HyundaiFlags
+  from openpilot.selfdrive.controls.lib.highway_correction_gain import default_strength
+  from openpilot.starpilot.lateral.live_preferences import LiveSteeringPreferences
+  from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
+
+  params = type("P", (), {"get_param_path": lambda self, key: str(tmp_path / key)})()
+  cp = structs.CarParams.new_message()
+  cp.steerControlType = 'torque'
+  cp.carFingerprint = CAR.KIA_EV6
+  cp.init('safetyConfigs', 1)[0].safetyModel = 'hyundaiCanfd'
+  cp.flags = int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_LKA_STEER_MSG)
+  assert default_strength(cp) == 65
+  assert math.isclose(read_gain(params, cp), .415)
+  reader = LiveSteeringPreferences(params, cp)
+  assert math.isclose(reader.current.highway_gain, .415)
+  owner = FeatureSettingsOwner(params, lambda _: True, vehicle_fingerprint=lambda: cp.carFingerprint,
+                               vehicle_params=lambda: cp, maps_available=lambda: False)
+  row = owner._highway_smoothing_row(True)
+  assert row.available
+  assert (row.value, row.default_value) == ('65', '65')
+  path = tmp_path / KEY
+  for raw, expected in ((b'10.0', 1.), (b'7', .7), (b'nan', 1.)):
+    path.write_bytes(raw)
+    assert read_gain(params, cp) == expected
+    assert reader._read().highway_gain == expected
+    assert path.read_bytes() == raw
+  path.write_bytes(b'10.0')
+  row = owner._highway_smoothing_row(True)
+  assert (row.value, row.default_value) == ('0', '65')
+  path.unlink()
+
+  cp.flags = int(HyundaiFlags.CANFD)
+  assert default_strength(cp) == 0
+  cp.flags |= int(HyundaiFlags.CANFD_LKA_STEER_MSG | HyundaiFlags.CCNC)
+  assert default_strength(cp) == 0
+  cp.flags &= ~int(HyundaiFlags.CCNC)
+  cp.steerControlType = 'angle'
+  assert default_strength(cp) == 0
+  cp.steerControlType = 'torque'
+  cp.carFingerprint = 'OTHER'
+  assert default_strength(cp) == 0
+  cp.carFingerprint = CAR.HYUNDAI_PALISADE_2023
+  cp.flags = int(HyundaiFlags.CANFD_LKA_STEER_MSG)
+  assert default_strength(cp) == 65

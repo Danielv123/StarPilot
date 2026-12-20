@@ -5,12 +5,14 @@
 openpilot/selfdrive/modeld/models/big_*_tinygrad.pkl -text
 *.svg -text
 *.png -text
+openpilot/selfdrive/assets/emoji.npz -text
 *.gif -text
 *.ttf -text
 *.otf -text
 *.woff -text
 *.woff2 -text
 *.wav -text
+openpilot/common/timezone_grid.bin -text
 openpilot/starpilot/galaxy/web/vendor/vue/vue.esm-browser.js -text
 *.apk -text
 openpilot/starpilot/galaxy/bin/hev-socks5-tunnel_linux_arm64 -text
@@ -63,3 +65,8 @@ openpilot/selfdrive/pandad/spi.o -text
 
 # Compressed recorded regression fixture; retain exact binary bytes.
 openpilot/starpilot/tests/testdata/ford_mache_lead_departure.json.gz -text
+
+# Exact VASM DSP artifacts and runtime identities.
+starpilot/assets/vision_models/vasm/*.so -text
+starpilot/assets/vision_models/vasm/*.dlc -text
+starpilot/assets/vision_models/vasm/dsp_runner -text

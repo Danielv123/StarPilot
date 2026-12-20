@@ -19,6 +19,20 @@ from openpilot.system.ui.widgets.list_view import ButtonAction, DualButtonAction
 from openpilot.system.ui.widgets.network import NetworkUI, PanelType, UIState
 
 
+class LiveSoftwareStatusDialog(ConfirmDialog):
+  def __init__(self, panel, item):
+    self.panel, self.item = panel, item
+    self.text = item.description or item.action_item.value
+    super().__init__(self.text, tr("OK"), cancel_text="", rich=True)
+
+  def _update_state(self):
+    self.panel._update_state()
+    text = self.item.description or self.item.action_item.value
+    if text != self.text:
+      self.text = text
+      self.set_text(text)
+
+
 class StarPilotSettingsAdapterLarge(Widget):
   def __init__(self, panel, fonts, title: str, on_back: Callable[[], None]):
     super().__init__()
@@ -104,7 +118,11 @@ class StarPilotSettingsAdapterLarge(Widget):
           if saved:
             actions.append((tr("Forget"), not busy))
           rows.append(FeatureRow(key, DisplayText(normalize_ssid(network.ssid)), f"{detail} - {security} - {network.strength}%",
-                                 available=owner._allowed(), actions=tuple(actions)))
+                                 available=owner._allowed(), actions=tuple(actions),
+                                 disabled_reason=("Wait for the network operation to finish." if busy else
+                                                  "Wi-Fi changes are restricted. Check connectivity permissions." if not owner._allowed() else
+                                                  "Already connected to this network." if connected else
+                                                  "Unsupported security. Choose a different network.")))
         if not owner._networks:
           rows.append(FeatureRow("", tr("Scanning Wi-Fi networks..."), ""))
         return self._state(page, rows)
@@ -126,6 +144,7 @@ class StarPilotSettingsAdapterLarge(Widget):
       elif isinstance(action, TextAction):
         value, enabled = action.text, False
       elif isinstance(action, DualButtonAction):
+        value = getattr(action, 'value', '')
         buttons = tuple((_resolve_value(button._label._text), button.enabled) for button in (
           action.left_button, action.right_button) if button.is_visible)
       elif isinstance(action, MultipleButtonAction):
@@ -139,8 +158,52 @@ class StarPilotSettingsAdapterLarge(Widget):
         buttons = ((tr(action._state.value), action._state != SshKeyActionState.LOADING),)
       else:
         enabled = False
-      rows.append(FeatureRow(key, item.title or tr("Device power"), value, choices=choices, available=enabled, actions=buttons))
+      description = item.description if self.title == "Software" and isinstance(action, ToggleAction) else ""
+      rows.append(FeatureRow(key, item.title or tr("Device power"), value, choices=choices, available=enabled, actions=buttons,
+                             reason=description, disabled_reason=self._disabled_reason(item, enabled and all(ok for _, ok in buttons)),
+                             status=isinstance(action, TextAction)))
     return self._state(page, rows)
+
+  def _disabled_reason(self, item, enabled):
+    if enabled:
+      return ""
+    if self.title == "Bluetooth":
+      from openpilot.starpilot.ui.disabled_feedback import bluetooth_reason
+      return bluetooth_reason(self.panel, item.title == "Bluetooth")
+    if self.title == "Software":
+      return self.panel._direct_update.disabled_reason()
+    if self.title == "Toggles":
+      if item is getattr(self.panel, "_long_personality_setting", None):
+        return "Driving personality requires openpilot longitudinal control."
+      for key, toggle in getattr(self.panel, "_toggles", {}).items():
+        if item is toggle:
+          if key in self.panel._locked_toggles:
+            return "This setting is locked by device policy."
+          if key == "IsRhdDetected":
+            return "Close the driver camera and wait for Offroad to change driving side."
+          return "Disengage before changing this setting."
+    if self.title == "Device":
+      from openpilot.selfdrive.ui.ui_state import ui_state
+      if item is getattr(self.panel, "_reset_calib_btn", None):
+        return "Disengage to reset calibration." if ui_state.engaged else "Wait for the reset or drive transition to finish."
+      if not ui_state.is_offroad():
+        return "Turn off the car and wait for Offroad to change this setting."
+    if isinstance(self.panel, NetworkUI):
+      if item.action_item is getattr(self.panel._advanced_panel, "_wifi_metered_action", None):
+        return "Turn off the hotspot and connect to Wi-Fi to change metering."
+      return "Wait for the network operation to finish."
+    if self.title == "Developer":
+      from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyAction
+      if isinstance(item.action_item, SshKeyAction):
+        return "Wait for the SSH key request to finish."
+      from openpilot.selfdrive.ui.ui_state import ui_state
+      if not ui_state.is_offroad():
+        return "Turn off the car and wait for Offroad to change developer settings."
+      if item is getattr(self.panel, "_long_maneuver_toggle", None):
+        return "Requires a recognized vehicle with openpilot longitudinal control."
+      if item is getattr(self.panel, "_lat_maneuver_toggle", None):
+        return "Connect a recognized vehicle first."
+    return ""
 
   def _state(self, page, rows):
     self.scroll = feature_scroll(self.scroll, 0, len(rows))
@@ -170,7 +233,7 @@ class StarPilotSettingsAdapterLarge(Widget):
     x, y = self._position(mouse_event.pos)
     state = self.snapshot()
     self.input.move(x, y, state, mouse_event.t if mouse_event.left_down else None)
-    if mouse_event.left_released and not (self.is_pressed and rl.check_collision_point_rec(mouse_event.pos, self._hit_rect)):
+    if mouse_event.left_released and not (self.is_pressed and rl.check_collision_point_rec(rl.Vector2(mouse_event.pos.x, mouse_event.pos.y), self._hit_rect)):
       # Finish releases skipped by Widget without restoring canceled taps.
       self.input.cancel_tap()
       self.input.release(x, y, state, mouse_event.t)
@@ -250,7 +313,10 @@ class StarPilotSettingsAdapterLarge(Widget):
     if request.kind == "details":
       if item.description_opened_callback is not None:
         item.description_opened_callback()
-      gui_app.push_widget(ConfirmDialog(item.description or row.value or row.label, tr("OK"), cancel_text="", rich=True))
+      if self.title == "Software" and item is self.panel._download_btn:
+        gui_app.push_widget(LiveSoftwareStatusDialog(self.panel, item))
+      else:
+        gui_app.push_widget(ConfirmDialog(item.description or row.value or row.label, tr("OK"), cancel_text="", rich=True))
     elif request.kind == "change" and isinstance(action, ToggleAction):
       action.set_state(not action.get_state())
       if action.toggle._callback is not None:

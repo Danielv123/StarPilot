@@ -8,6 +8,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.hyundai.ecu_startup import Outcome
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.radar_interface import RadarInterface
+from opendbc.car.hyundai.tests.test_niro_hda2_alpha_bsm import niro_interface
 from opendbc.car.hyundai.tests.test_torque_ev_startup import Keeper
 from opendbc.car.hyundai.tests.test_generic_hda2_startup_lifecycle import physical_frames as source_frames
 from opendbc.car.hyundai.tests.test_ccnc_six import params
@@ -22,12 +23,20 @@ from openpilot.selfdrive.car.card import Car
 from openpilot.starpilot.vehicle_startup import VehicleStartupOwner
 
 
+@pytest.mark.parametrize("platform,unmarked,marked", [(CAR.KIA_CARNIVAL_2025, 0x20B4, 0x28B4),
+                                                      (CAR.KIA_NIRO_EV_2ND_GEN, 0x95, 0x1895)])
 @pytest.mark.parametrize("scenario", (
-  "healthy_suppressed", "healthy_positive", "stale_control", "active_control", "missing_source",
+  "parked_refusal", "healthy_suppressed", "healthy_positive", "stale_control", "active_control", "missing_source",
   "native_mode", "cruise_fault", "stock_engaged", "disable_negative", "disable_malformed", "restore_failure", "publisher_failure"))
-def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenario):
-  stock = params(CAR.KIA_CARNIVAL_2025, hda2=True, alt_buttons=True, alpha=True, adas=True, alt_lka=True)
-  assert stock.safetyConfigs[0].safetyParam == 0x20B4 and qualified_long(stock) and not ev_scc_eligible(stock)
+def test_actual_card_defers_adas_until_initialized_and_then_native_rx(platform, unmarked, marked, scenario):
+  if platform == CAR.KIA_NIRO_EV_2ND_GEN:
+    stock = niro_interface(True, b"\xf1\x00SG2 ADRV 1.00 1.05 220609").CP
+  else:
+    stock = params(platform, hda2=True, alt_buttons=True, alpha=True, adas=True, alt_lka=True)
+  assert stock.safetyConfigs[0].safetyParam == unmarked and qualified_long(stock)
+  niro = platform == CAR.KIA_NIRO_EV_2ND_GEN
+  assert ev_scc_eligible(stock) == niro
+  excluded = (0x1A0, 0x160) if niro else (0x1A0, 0x1CF, 0x160)
   native = libsafety_py.libsafety
   assert native.set_safety_hooks(int(structs.CarParams.SafetyModel.elm327), 1) == 0
   native.init_tests()
@@ -51,6 +60,8 @@ def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenar
       def get_data(self, timeout):
         sender([(0x730, bytes([len(command)]) + command + bytes(7 - len(command)), bus)])
         if command == b"\x28\x83\x01":
+          if scenario == "parked_refusal":
+            return {(0x730, None): b"\x7f\x28\x22"}
           muted[0] = True
           if scenario in ("disable_negative", "restore_failure"):
             return {(0x730, None): b"\x7f\x28\x22"}
@@ -58,7 +69,7 @@ def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenar
             return {(0x730, None): b"\x68"}
           return {(0x730, None): b"\x68\x03"} if scenario == "healthy_positive" else {}
         if command == b"\x28\x00\x01":
-          if scenario == "restore_failure":
+          if scenario in ("restore_failure", "parked_refusal"):
             return {}
           muted[0] = False
         return {(0x730, None): b""}
@@ -100,12 +111,13 @@ def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenar
       startup.admission = card.startup_diagnostic_admission
       card.params.put_bool("IsOffroad", False, block=True)
       original_cp = card.CP.to_dict()
-      assert card.CP.safetyConfigs[0].safetyParam == 0x28B4 and card.CP.alternativeExperience == 32
-      assert not ev_scc_eligible(card.CP)
+      assert card.CP.safetyConfigs[0].safetyParam == marked and card.CP.alternativeExperience == 32
+      assert ev_scc_eligible(card.CP) == niro
       # Explicit synthetic delayed producer: stock has not been told to stop.
       for tick in range(1, 701):
         now[0] += 10_000_000
-        state = card.CI.update([(now[0], [f for f in source_frames(card.CI, tick) if f[0] not in (0x1A0, 0x1CF, 0x160)])])
+        frames = source_frames(card.CI, tick, parked=scenario == "parked_refusal")
+        state = card.CI.update([(now[0], [f for f in frames if f[0] not in excluded])])
       assert state.canValid and not state.canTimeout and not state.accFaulted
       assert not requests and not muted[0] and startup.keeper is None
       command = structs.CarControl(enabled=scenario == "active_control", latActive=scenario == "active_control").as_reader()
@@ -123,13 +135,36 @@ def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenar
       update_sm(card, command, stale=scenario == "stale_control")
       card.controls_update(state, command, initialize_only=True)
       assert not requests and not muted[0] and not card.ci_initialized
-      if scenario in ("disable_negative", "disable_malformed", "restore_failure", "publisher_failure"):
+      if scenario == "parked_refusal" and not niro:
+        card.controls_update(state, command)
+        assert startup.outcome is Outcome.STOCK_RESTART_PENDING and not startup.restored
+        assert not card.ci_initialized and not startup.handed_off and startup.keeper is None
+        monitor = startup.stock_monitor
+        assert monitor.CP.pcmCruise and not monitor.CP.openpilotLongitudinalControl
+        with patch.object(card, "state_update", return_value=(state, None)), patch.object(card, "state_publish"), \
+             patch.object(card, "radar_publish"), patch.object(card, "radar_update"):
+          for tick in range(1, 641):
+            now[0] += 10_000_000
+            frames = source_frames(monitor, tick, parked=True)
+            if tick <= 600:
+              frames = [f for f in frames if f[0] != 0x1A0]
+            card._deferred_radar_can = [(now[0], frames)]
+            update_sm(card, command)
+            card._step()
+            if tick <= 600:
+              assert saved.get_bool("AlphaLongitudinalEnabled") and not saved.get_bool("OnroadCycleRequested")
+        assert not saved.get_bool("AlphaLongitudinalEnabled") and saved.get_bool("OnroadCycleRequested")
+        assert not saved.get_bool("ControlsReady") and startup.stock_monitor is None
+        assert card.CP.to_dict() == original_cp and not card.ci_initialized
+        assert all(address == 0x730 for address, _, _ in emitted)
+        return
+      if scenario in ("disable_negative", "disable_malformed", "restore_failure", "publisher_failure", "parked_refusal"):
         with pytest.raises(RuntimeError, match="pending"):
           card.controls_update(state, command)
         assert startup.outcome is Outcome.ABORT_UNCERTAIN and not card.ci_initialized
         assert card.CP.to_dict() == original_cp and not startup.handed_off
         assert muted[0] == (scenario == "restore_failure")
-        assert startup.restored == (scenario != "restore_failure")
+        assert startup.restored == (scenario not in ("restore_failure", "parked_refusal"))
         return
       card.controls_update(state, command)
       if not scenario.startswith("healthy"):
@@ -151,7 +186,7 @@ def test_actual_card_defers_carnival_until_initialized_and_then_native_rx(scenar
       assert not emitted and not startup.handed_off
       for tick in range(701, 811):
         now[0] += 10_000_000
-        frames = [f for f in source_frames(card.CI, tick) if f[0] not in (0x1A0, 0x1CF, 0x160)]
+        frames = [f for f in source_frames(card.CI, tick) if f[0] not in excluded]
         state = card.CI.update([(now[0], frames)])
         native.set_timer(tick * 10_000)
         for address, data, bus in frames:

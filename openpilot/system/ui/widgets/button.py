@@ -85,6 +85,8 @@ BUTTON_DISABLED_BACKGROUND_COLORS = {
 
 
 class Button(Widget):
+  disabled_reason = ""
+
   def __init__(self,
                text: str | Callable[[], str],
                click_callback: Callable[[], None] | None = None,
@@ -97,6 +99,7 @@ class Button(Widget):
                icon=None,
                elide_right: bool = False,
                multi_touch: bool = False,
+               font: rl.Font | None = None,
                ):
 
     super().__init__()
@@ -105,7 +108,7 @@ class Button(Widget):
     self._background_color = BUTTON_BACKGROUND_COLORS[self._button_style]
 
     self._label = Label(text, font_size, font_weight, text_alignment, text_padding=text_padding,
-                        text_color=BUTTON_TEXT_COLOR[self._button_style], icon=icon, elide_right=elide_right)
+                        text_color=BUTTON_TEXT_COLOR[self._button_style], icon=icon, elide_right=elide_right, font=font)
 
     self._click_callback = click_callback
     self._multi_touch = multi_touch

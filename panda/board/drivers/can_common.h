@@ -1,7 +1,16 @@
-#pragma once
+#ifndef BOARD_DRIVERS_CAN_COMMON_H
+#define BOARD_DRIVERS_CAN_COMMON_H
 
 #include "board/drivers/drivers.h"
 #include "opendbc/safety/ignition.h"
+
+#ifdef STM32H7
+#define safety_access_open() mpu_safety_open()
+#define safety_access_close() mpu_safety_close()
+#elif defined(PAIRED_SAFETY)
+#define safety_access_open() ENTER_CRITICAL()
+#define safety_access_close() EXIT_CRITICAL()
+#endif
 
 uint32_t safety_tx_blocked = 0;
 uint32_t safety_rx_invalid = 0;
@@ -185,17 +194,32 @@ bool can_check_checksum(CANPacket_t *packet) {
   return (calculate_checksum((uint8_t *) packet, CANPACKET_HEAD_SIZE + GET_LEN(packet)) == 0U);
 }
 
+void board_can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
+
+#ifndef PAIRED_SAFETY
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
+  board_can_send(to_push, bus_number, skip_tx_hook);
+}
+#endif
+
+void board_can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
   bool tx_allowed = skip_tx_hook;
   if (!tx_allowed) {
-    #ifdef STM32H7
-    mpu_safety_open();
+    #if defined(STM32H7) || defined(PAIRED_SAFETY)
+    safety_access_open();
     #endif
+#ifdef PAIRED_SAFETY
+    tx_allowed = paired_tx(to_push);
+#else
     tx_allowed = safety_tx_hook(to_push) != 0;
-    #ifdef STM32H7
-    mpu_safety_close();
+#endif
+    #if defined(STM32H7) || defined(PAIRED_SAFETY)
+    safety_access_close();
     #endif
   }
+  #ifdef PAIRED_SAFETY
+  tx_allowed = tx_allowed && !redundancy_fault;
+  #endif
   if (tx_allowed) {
     if (bus_number < PANDA_CAN_CNT) {
       // add CAN packet to send queue
@@ -203,13 +227,13 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
       process_can(CAN_NUM_FROM_BUS_NUM(bus_number));
     }
   } else {
-    safety_tx_blocked += 1U;
-    to_push->returned = 0U;
-    to_push->rejected = 1U;
+      safety_tx_blocked += 1U;
+      to_push->returned = 0U;
+      to_push->rejected = 1U;
 
-    // data changed
-    can_set_checksum(to_push);
-    rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
+      // data changed
+      can_set_checksum(to_push);
+      rx_buffer_overflow += can_push(&can_rx_q, to_push) ? 0U : 1U;
   }
 }
 
@@ -222,3 +246,5 @@ bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len) {
   }
   return ret;
 }
+
+#endif  // BOARD_DRIVERS_CAN_COMMON_H

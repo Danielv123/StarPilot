@@ -1,9 +1,12 @@
 """Actual owner and daemon imports with hardware operations replaced by fakes."""
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 
 from unittest.mock import Mock, patch
+
+import pytest
 from openpilot.starpilot.bluetooth.owner import BluetoothRejected as Rejected
 from openpilot.starpilot.system.starport.bluetooth_bridge import SharedBluetoothOwner as OwnerMethods
 from openpilot.starpilot.system.starport import daemon
@@ -79,6 +82,7 @@ class CompanionTests(unittest.TestCase):
       self.devices[address]['connected'] = operation == 'connect'
     self.client.operation = operation
     host = Supervisor.__new__(Supervisor)
+    host.log = Mock()
     host._lock = threading.RLock()
     host.config = {'receiver_address': ADAPTER, 'companion_address': 'saved-car', 'companion_name': 'My car'}
     host._shared_bluetooth_owner = self.owner
@@ -222,6 +226,7 @@ class CompanionTests(unittest.TestCase):
   def test_manual_car_save_cannot_cross_receiver_change(self):
     from openpilot.starpilot.system.starport.supervisor import Supervisor
     host = Supervisor.__new__(Supervisor)
+    host.log = Mock()
     host._lock = threading.RLock()
     host._thread, host._bluez = None, None
     host.config = {'receiver_address': ADAPTER, 'companion_address': '', 'companion_name': ''}
@@ -260,6 +265,7 @@ class CompanionTests(unittest.TestCase):
   def test_manual_car_save_revalidates_source_after_action(self):
     from openpilot.starpilot.system.starport.supervisor import Supervisor
     host = Supervisor.__new__(Supervisor)
+    host.log = Mock()
     host._lock = threading.RLock()
     host.config = {'receiver_address': ADAPTER, 'companion_address': '', 'companion_name': ''}
     host._shared_bluetooth_owner = self.owner
@@ -281,6 +287,7 @@ class CompanionTests(unittest.TestCase):
   def test_forgetting_the_selected_car_stops_its_retry_then_deletes_it(self):
     from openpilot.starpilot.system.starport.supervisor import Supervisor
     host = Supervisor.__new__(Supervisor)
+    host.log = Mock()
     host._lock = threading.RLock()
     host.config = {'receiver_address': ADAPTER}
     host._shared_bluetooth_owner = self.owner
@@ -302,6 +309,7 @@ class CompanionTests(unittest.TestCase):
   def test_forgetting_the_selected_car_waits_out_pairing_and_expired_sessions(self):
     from openpilot.starpilot.system.starport.supervisor import Supervisor
     host = Supervisor.__new__(Supervisor)
+    host.log = Mock()
     host.config = {'receiver_address': ADAPTER}
     host._shared_bluetooth_owner = self.owner
     host.stop = Mock()
@@ -405,3 +413,177 @@ class CompanionTests(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+def adapter_host(car_uuids=(HFP,)):
+  from openpilot.starpilot.system.starport.supervisor import Supervisor
+  host = Supervisor.__new__(Supervisor)
+  host.config = {'receiver_address': ADAPTER, 'companion_address': '', 'car_type': 'adapter', 'connection': 'wireless'}
+  host._wired_car = ''
+  host._pairing_until = 0.0
+  host._shared_bluetooth_owner = Mock(companion_accepts=Mock(return_value=False))
+  host.log = Mock()
+  phone = Mock()
+  phone.devices.return_value = [
+    {'address': ADAPTER, 'name': 'Adapter', 'paired': True, 'connected': True, 'uuids': []},
+    {'address': CAR, 'name': 'HandsFreeLink', 'paired': True, 'connected': False, 'uuids': list(car_uuids)},
+  ]
+  return host, phone
+
+
+def test_refused_car_is_named_in_the_adapter_error():
+  host, phone = adapter_host()
+  assert not host._hfp_accepts(CAR.lower())
+  message = host._missing_adapter_car(phone, ADAPTER)
+  assert message.startswith('Pair your car too') and 'HandsFreeLink' in message
+  assert host.log.call_args.kwargs == {
+    'paired': [{'tail': '01', 'handsfree': True, 'connected': False, 'services': ['111e']}], 'refused_tail': '01',
+    'adapter_connected': True}
+
+
+def test_adapter_car_note_is_logged_only_when_it_changes():
+  host, phone = adapter_host()
+  host._missing_adapter_car(phone, ADAPTER)
+  host._missing_adapter_car(phone, ADAPTER)
+  assert host.log.call_count == 1
+  phone.devices.return_value[0]['connected'] = False
+  host._missing_adapter_car(phone, ADAPTER)
+  assert host.log.call_count == 2 and host.log.call_args.kwargs['adapter_connected'] is False
+
+
+def test_old_or_other_adapter_refusal_is_not_shown(monkeypatch):
+  from openpilot.starpilot.system.starport import supervisor
+  host, phone = adapter_host()
+  host._hfp_accepts(CAR)
+  monkeypatch.setattr(supervisor.time, 'monotonic', lambda: 10_000.0)
+  assert host._missing_adapter_car(phone, ADAPTER).endswith('Tap Pair car in StarPort setup')
+  host._refused_car = ('02:00:00:00:00:09', CAR, 10_000.0)
+  assert host._missing_adapter_car(phone, ADAPTER).endswith('Tap Pair car in StarPort setup')
+
+
+def test_accessory_without_handsfree_keeps_the_usual_error():
+  host, phone = adapter_host(car_uuids=('0000110b-0000-1000-8000-00805f9b34fb',))
+  assert host._missing_adapter_car(phone, ADAPTER).endswith('Tap Pair car in StarPort setup')
+  assert host.log.call_args.kwargs['paired'][0]['services'] == ['110b']
+
+
+def test_selected_car_or_builtin_setup_records_no_refusal():
+  host, _ = adapter_host()
+  host.config['companion_address'] = '02:00:00:00:00:03'
+  host._hfp_accepts(CAR)
+  host.config.update(companion_address='', car_type='builtin')
+  host._hfp_accepts(CAR)
+  assert host._refused_car[1] == ''
+
+
+def test_device_list_failure_propagates():
+  host, phone = adapter_host()
+  phone.devices.side_effect = RuntimeError('BlueZ is not running')
+  with pytest.raises(RuntimeError, match='BlueZ'):
+    host._missing_adapter_car(phone, ADAPTER)
+
+
+def test_adapter_car_connect_outcomes_are_logged():
+  host, _ = adapter_host()
+  host._companion_action = Mock(return_value=None)
+  assert host.companion_bluetooth_action('connect', CAR, SESSION) is None
+  assert host.log.call_args.kwargs == {'tail': '01', 'outcome': 'not_holding_bluetooth'}
+  host._companion_action.side_effect = RuntimeError('Selected car connection was not confirmed')
+  with pytest.raises(RuntimeError):
+    host.companion_bluetooth_action('connect', CAR, SESSION)
+  assert host.log.call_args.kwargs['outcome'] == 'failed'
+  host.log.reset_mock()
+  host._companion_action = Mock(return_value=None)
+  host.companion_bluetooth_action('disconnect', CAR, SESSION)
+  host.log.assert_not_called()
+
+
+def adapter_supervisor(tmp_path, monkeypatch, phone):
+  from openpilot.starpilot.system.starport.tests.fake_head_unit import make_identity
+  from openpilot.starpilot.system.starport.tests.test_starport import make_supervisor
+  sup, _ = make_supervisor(make_identity(tmp_path / 'identity'), tmp_path, monkeypatch, lambda *a, **k: None)
+  sup.config.update(car_type='adapter', connection='wireless', car_profile_override='default')
+  sup._phone = lambda: phone
+  return sup
+
+
+def car_phone(uuids=(HFP,), paired=True):
+  car = {'address': CAR, 'name': 'HandsFreeLink', 'paired': paired, 'connected': False, 'uuids': list(uuids)}
+  return Mock(devices=Mock(return_value=[car]), device=Mock(return_value=car))
+
+
+def test_pair_car_window_saves_the_car_behind_the_adapter(tmp_path, monkeypatch):
+  phone = car_phone()
+  sup = adapter_supervisor(tmp_path, monkeypatch, phone)
+  sup._pairing_known, sup._pairing_target = set(), 'car'
+  monkeypatch.setattr(sup, 'pairing_status', lambda: {'active': True, 'approved': True, 'receiver': {'address': CAR}})
+  monkeypatch.setattr(sup, 'cancel_pairing', Mock())
+  sup._select_new_car()
+  assert (sup.config['companion_address'], sup.config['companion_name'], sup.config['companion_learned']) == (CAR, 'HandsFreeLink', False)
+  phone.set_trusted.assert_called_once_with(CAR)
+  sup.cancel_pairing.assert_called_once()
+
+
+@pytest.mark.parametrize('uuids, approved', [((), True), ((HFP,), False)])
+def test_pair_car_window_ignores_a_device_without_hands_free_or_approval(tmp_path, monkeypatch, uuids, approved):
+  sup = adapter_supervisor(tmp_path, monkeypatch, car_phone(uuids))
+  sup._pairing_known, sup._pairing_target = set(), 'car'
+  monkeypatch.setattr(sup, 'pairing_status', lambda: {'active': True, 'approved': approved, 'receiver': {'address': CAR}})
+  sup._select_new_car()
+  assert sup.config['companion_address'] == ''
+
+
+def test_pairing_target_is_validated(tmp_path, monkeypatch):
+  sup = adapter_supervisor(tmp_path, monkeypatch, car_phone())
+  with pytest.raises(ValueError):
+    sup.prepare_pairing(target='phone')
+  sup.config['car_type'] = 'builtin'
+  with pytest.raises(RuntimeError, match='adapter'):
+    sup.prepare_pairing(target='car')
+
+
+def unfocused_session(granted=None, held=60.0):
+  return SimpleNamespace(focus_granted_at=granted, focus_changed_at=1.0, focus_requested_at=time.monotonic() - held,
+                         car_bluetooth_address=lambda: CAR.lower())
+
+
+def test_a_car_that_kept_its_own_screen_is_learned_when_paired_with_hands_free(tmp_path, monkeypatch):
+  sup = adapter_supervisor(tmp_path, monkeypatch, car_phone())
+  sup.log = Mock()
+  sup._learn_adapter_car(unfocused_session(), sup.config['receiver_address'])
+  assert (sup.config['companion_address'], sup.config['companion_learned']) == (CAR, True)
+  assert CAR not in str(sup.log.call_args_list) and CAR.lower() not in str(sup.log.call_args_list)
+
+
+@pytest.mark.parametrize('session, phone, receiver', [
+  (unfocused_session(granted=2.0), car_phone(), None),
+  (None, car_phone(), None),
+  (unfocused_session(), car_phone(paired=False), None),
+  (unfocused_session(), car_phone(uuids=()), None),
+  (unfocused_session(), car_phone(), 'AA:BB:CC:DD:EE:99'),
+])
+def test_a_car_is_not_learned_without_evidence_or_after_the_adapter_changed(tmp_path, monkeypatch, session, phone, receiver):
+  sup = adapter_supervisor(tmp_path, monkeypatch, phone)
+  if session is None:
+    session = unfocused_session(held=2.0)
+  sup._learn_adapter_car(session, receiver or sup.config['receiver_address'])
+  assert sup.config['companion_address'] == '' and not sup.config['companion_learned']
+
+
+@pytest.mark.parametrize('learned, error', [(True, 'Pair your car too'), (False, 'refused')])
+def test_only_a_learned_car_that_will_not_connect_lets_the_adapter_go_ahead(tmp_path, monkeypatch, learned, error):
+  bluez = Mock()
+  bluez.device.return_value = {'address': 'AA:BB:CC:DD:EE:01', 'paired': True, 'starport': True, 'uuids': []}
+  bluez.devices.return_value = [{**bluez.device.return_value, 'connected': True}]
+  sup = adapter_supervisor(tmp_path, monkeypatch, bluez)
+  sup.config.update(companion_address=CAR, companion_name='HandsFreeLink', companion_learned=learned)
+  sup._shared_bluetooth_owner = Mock(prepare_companion=Mock(side_effect=Rejected('refused')))
+  with pytest.raises((RuntimeError, Rejected), match=error):
+    sup._attempt(None)
+
+
+def test_forgetting_the_adapter_clears_a_learned_car(tmp_path, monkeypatch):
+  sup = adapter_supervisor(tmp_path, monkeypatch, car_phone())
+  sup.config.update(companion_address=CAR, companion_name='HandsFreeLink', companion_learned=True)
+  sup.forget_receiver(sup.config['receiver_address'])
+  assert (sup.config['companion_address'], sup.config['companion_learned']) == ('', False)

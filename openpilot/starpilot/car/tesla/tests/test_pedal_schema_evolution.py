@@ -116,6 +116,23 @@ def test_standalone_startup_does_not_modify_parent_and_old_relay_preserves_navig
     assert_occupied_equal(parent, recovered)
 
 
+def test_regen_gear_and_radar_brake_hold_defaults_and_old_reader_relay(historical):
+  old = historical.StarPilotCarState.new_message(sourceCarStateMonoTime=123456, lateralAuthorityUnavailable=True)
+  with custom.StarPilotCarState.from_bytes(old.to_bytes()) as decoded:
+    assert not decoded.gmRegenGear
+    assert not decoded.toyotaRadarBrakeHold
+    new = decoded.as_builder()
+  new.gmRegenGear = True
+  assert not new.toyotaRadarBrakeHold
+  new.toyotaRadarBrakeHold = True
+  assert new.gmRegenGear
+  with historical.StarPilotCarState.from_bytes(new.to_bytes()) as old_reader:
+    assert old_reader.to_dict() == old.to_dict()
+    relayed = old_reader.as_builder().to_bytes()
+  with custom.StarPilotCarState.from_bytes(relayed) as recovered:
+    assert recovered.to_dict() == new.to_dict()
+
+
 def test_old_gps_and_pedal_status_survive_current_reader_and_old_relay(historical):
   old = historical.StarPilotCarState.new_message(pedalMaxRegen=True, pedalLongActive=True,
     sourceCarStateMonoTime=123456, gps={'sourceMonoTime': 123456, 'latitude': 41.25,
@@ -207,7 +224,9 @@ def test_additive_steering_limits_preserve_defaults_and_survive_incumbent_relay(
   with custom.StarPilotCarState.from_bytes(original.to_bytes()) as decoded:
     assert not decoded.steeringLimitInfo.valid
     assert decoded.steeringLimitInfo.monoTime == 0
+    assert decoded.toyotaDashGap == 0
     current = decoded.as_builder()
+  current.toyotaDashGap = 2
   current.feedbackPublication = {'version': 1, 'publicationSequence': 27, 'reportedTorque': 0.25}
   current.toyotaCruise = {'version': 1, 'status': 'active', 'targetKph': 72., 'sessionId': 'incumbent'}
   current.steeringLimitInfo = {
@@ -325,8 +344,11 @@ def test_reviewed_vision_addition_does_not_allow_other_schema_changes(historical
   ('dashboardSpeedLimit @3 :Float32;', 'dashboardSpeedLimit @3 :Float64;'),
   ('toyotaCruise @38 :ToyotaCruise;', 'toyotaCruise @38 :StarPilotCarControl.SteeringLimitInfo;'),
   ('steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo;', 'steeringLimitInfo @39 :StarPilotCarState.Gps;'),
-  ('steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo;',
-   'steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo; unreviewed @40 :Bool;'),
+  ('gmRegenGear @40 :Bool;', 'gmRegenGear @40 :Bool = true;'),
+  ('toyotaRadarBrakeHold @42 :Bool;', 'toyotaRadarBrakeHold @42 :Bool = true;'),
+  ('preapRadarStatus @43 :UInt8;', 'preapRadarStatus @43 :UInt8 = 1;'),
+  ('preapFollowDial @44 :UInt8;', 'preapFollowDial @44 :UInt8 = 1;'),
+  ('preapFollowDial @44 :UInt8;', 'preapFollowDial @44 :UInt8; unreviewed @45 :Bool;'),
 ])
 def test_reviewed_steering_addition_does_not_allow_other_schema_changes(historical, tmp_path, before, after):
   source = Path(CEREAL_PATH, 'custom.capnp').read_text()
@@ -370,11 +392,13 @@ def test_additive_force_stop_fields_preserve_defaults_and_incumbent_relay(histor
     assert decoded.forceStopEpisodeMonoTime == 0
     assert decoded.departureAlertKind == 0
     assert decoded.departureAlertMonoTime == 0
+    assert decoded.extraBoostMps2 == 0.0
     current = decoded.as_builder()
   current.forceStopBraking = True
   current.forceStopEpisodeMonoTime = 44
   current.departureAlertKind = 2
   current.departureAlertMonoTime = 55
+  current.extraBoostMps2 = 0.25
   expected = current.to_dict()
   with historical.StarPilotLongitudinalPlan.from_bytes(current.to_bytes()) as prior:
     assert prior.to_dict() == incumbent
@@ -389,7 +413,7 @@ def test_additive_force_stop_fields_preserve_defaults_and_incumbent_relay(histor
   ('forceStopBraking @5 :Bool;', 'forceStopBraking @5 :Bool = true;'),
   ('forceStopEpisodeMonoTime @6 :UInt64;', 'forceStopEpisodeMonoTime @6 :UInt32;'),
   ('forceStopEpisodeMonoTime @6 :UInt64;', 'forceStopEpisodeMonoTime @6 :UInt64 = 1;'),
-  ('forceStopEpisodeMonoTime @6 :UInt64;', 'forceStopEpisodeMonoTime @6 :UInt64; unreviewed @9 :Bool;'),
+  ('forceStopEpisodeMonoTime @6 :UInt64;', 'forceStopEpisodeMonoTime @6 :UInt64; unreviewed @10 :Bool;'),
 ])
 def test_reviewed_force_stop_addition_rejects_other_changes(historical, tmp_path, before, after):
   source = Path(CEREAL_PATH, 'custom.capnp').read_text()
@@ -400,3 +424,40 @@ def test_reviewed_force_stop_addition_rejects_other_changes(historical, tmp_path
   changed = parser.load(str(path), imports=[CEREAL_PATH, str(files('opendbc') / 'car')])
   with pytest.raises(AssertionError):
     compare_node(historical.StarPilotLongitudinalPlan, changed.StarPilotLongitudinalPlan)
+
+
+def test_additive_perceived_stop_preserves_defaults_and_incumbent_relay(historical):
+  old = historical.SlcState.ConditionalModeState.new_message(
+    version=1, sessionId='scene', sequence=3, observedMonoTime=40, validUntilMonoTime=50,
+    driveStartMonoTime=10, modelMonoTime=20, carStateMonoTime=30, settingsRevision=7,
+    settingsFingerprint='settings', choice='stock', hasOverride=True,
+    experimental=False, status='ready', reason='observed', statusCode=2)
+  incumbent = old.to_dict()
+  with custom.SlcState.ConditionalModeState.from_bytes(old.to_bytes()) as decoded:
+    assert not decoded.perceivedStop
+    assert {name: decoded.to_dict()[name] for name in incumbent} == incumbent
+    current = decoded.as_builder()
+  current.perceivedStop = True
+  expected = current.to_dict()
+  with historical.SlcState.ConditionalModeState.from_bytes(current.to_bytes()) as prior:
+    assert prior.to_dict() == incumbent
+    relayed = prior.as_builder().to_bytes()
+  with custom.SlcState.ConditionalModeState.from_bytes(relayed) as recovered:
+    assert recovered.to_dict() == expected
+
+
+@pytest.mark.parametrize(('before', 'after'), [
+  ('perceivedStop @16 :Bool;', 'perceivedStop @16 :Bool = true;'),
+  ('perceivedStop @16 :Bool;', 'perceivedStop @16 :UInt8;'),
+  ('hasOverride @11 :Bool;', 'hasOverride @11 :Bool = true;'),
+  ('perceivedStop @16 :Bool;', 'perceivedStop @16 :Bool; unreviewed @17 :Bool;'),
+])
+def test_reviewed_perceived_stop_rejects_other_changes(historical, tmp_path, before, after):
+  source = Path(CEREAL_PATH, 'custom.capnp').read_text()
+  assert source.count(before) == 1
+  path = tmp_path / 'unreviewed-perceived-stop.capnp'
+  path.write_text(source.replace(before, after))
+  parser = capnp.SchemaParser()
+  changed = parser.load(str(path), imports=[CEREAL_PATH, str(files('opendbc') / 'car')])
+  with pytest.raises(AssertionError):
+    compare_node(historical.SlcState.ConditionalModeState, changed.SlcState.ConditionalModeState)

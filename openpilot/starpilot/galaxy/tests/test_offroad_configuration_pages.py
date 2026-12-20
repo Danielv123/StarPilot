@@ -56,12 +56,12 @@ class TestOffroadConfigurationPages(unittest.TestCase):
           with self.subTest(page=name):
             current = self.editable_inventory(self.page(name))
             expected = saved[name]
-            if name == 'driving_options':
+            if name == 'developer':
               # gated by Park, not by the vehicle
-              self.assertEqual([row[0] for row in expected], ['Use VOACC', 'Always Hold Enhanced Stops'])
-              self.assertEqual([row[1] for row in expected], [False, False])
-              self.assertEqual([row[1] for row in current], [True, True])
-              expected = [(row[0], True, *row[2:]) for row in expected]
+              self.assertEqual([row[0] for row in expected[:2]], ['Use VOACC', 'Always Hold Enhanced Stops'])
+              self.assertEqual([row[1] for row in expected[:2]], [False, False])
+              self.assertEqual([row[1] for row in current[:2]], [True, True])
+              expected = [(row[0], True, *row[2:]) for row in expected[:2]] + expected[2:]
             if name == 'profiles':
               # Saved configuration uses the native catalog; this preference is Galaxy-only.
               label = 'Disengage on Accelerator Pedal'
@@ -101,10 +101,9 @@ class TestOffroadConfigurationPages(unittest.TestCase):
     index = next(i for i, row in enumerate(offsets['rows']) if row['label'].endswith('offset'))
     intent = self.gateway.preview(offsets['view'], index, 0, 'session', b'generation', value=3)
     self.assertTrue(self.gateway.confirm(intent['intent'], 'session', b'generation'))
+    self.assertTrue({'conditional', 'conditional/cem'}.isdisjoint(PAGES))
     expected = {
       'aol': ('Enable Always On Lateral', 'Brake pause below'),
-      'conditional': ('Driving Mode',),
-      'conditional/cem': ('Speed threshold', 'Speed with lead', 'Stop lights'),
       'lane_change': ('Allow lane changes', 'Minimum lane-change speed', 'Automatic Lane Changes', 'Lane Change Speed'),
       'slc': ('Speed Limit Controller', 'Confirm limits'),
       'profiles': ('Enhanced Stops', 'Selected Acceleration Profile', 'Selected Deceleration Profile'),

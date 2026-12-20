@@ -1,7 +1,24 @@
-"""Normal-bus discovery for explicitly selected Ford CAN-FD vehicles."""
+"""Normal-bus discovery for Ford vehicles."""
 import time
 
 from opendbc.car.ford.values import CAR, FordFlags
+from opendbc.car.structs import CarParams
+
+LIGHTNING_EPS_ADDRESS = 0x730
+ESSENTIAL_ECU_ADDRESSES = frozenset({0x706, 0x730, 0x760, 0x764})
+
+
+def normal_bus_layout_present(finger):
+  if not finger:
+    return False
+  if any(finger.get(bus, {}).get(addr) != length for (bus, addr), length in NORMAL_BUS0_LAYOUT.items()):
+    return False
+  return any(finger.get(bus, {}).get(addr) == length for (bus, addr), length in CAMERA_STEERING_LAYOUT.items())
+
+
+def essential_ecu_count(car_fw):
+  return len({fw.address for fw in car_fw if fw.brand == 'ford' and not fw.logging and
+              fw.bus in (0, 4) and fw.address in ESSENTIAL_ECU_ADDRESSES})
 
 
 def normal_bus0_queries():
@@ -38,11 +55,33 @@ def normal_bus0_selection(candidate):
               not CAR(candidate).config.flags & FordFlags.LKA_STEERING and normal_bus0_queries())
 
 
+def lightning_eps_retry_bus(car_fw):
+  from opendbc.car.fw_versions import build_fw_dict, VERSIONS
+
+  ford_fw = [fw for fw in car_fw if fw.brand == 'ford' and not fw.logging and fw.bus in (0, 4)]
+  if not ford_fw or any(fw.address == LIGHTNING_EPS_ADDRESS for fw in ford_fw):
+    return None
+
+  # Require all three other Lightning identification replies on a single normal bus.
+  expected = VERSIONS['ford'][CAR.FORD_F_150_LIGHTNING_MK1]
+  supporting_ecus = (CarParams.Ecu.abs, CarParams.Ecu.fwdCamera, CarParams.Ecu.fwdRadar)
+  candidates = []
+  for bus in {fw.bus for fw in ford_fw}:
+    observed = build_fw_dict([fw for fw in ford_fw if fw.bus == bus], filter_brand='ford')
+    if all(observed.get((addr, subaddr), set()).intersection(versions)
+           for (ecu, addr, subaddr), versions in expected.items() if ecu in supporting_ecus):
+      candidates.append(bus)
+  if len(candidates) == 1 and normal_bus0_queries():
+    return candidates[0]
+  return None
+
+
 # Normal harness PT/chassis and stock-camera messages. This selects only a
 # diagnostic query family; live VIN, ECU responses and fingerprinting still
 # determine the vehicle and its control configuration.
 NORMAL_BUS0_LAYOUT = {(0, 0x82): 8, (0, 0x165): 8, (0, 0x204): 8,
-                      (0, 0x217): 8, (2, 0x3CA): 8, (2, 0x3D6): 8}
+                      (0, 0x217): 8, (2, 0x3CA): 8}
+CAMERA_STEERING_LAYOUT = {(2, 0x3D3): 8, (2, 0x3D6): 8}
 
 
 def normal_bus_query_brand(can_recv, hyundai_probe, *, gm_probe=None, volvo_probe=None, tesla_probe=None, clock=time.monotonic):
@@ -54,6 +93,10 @@ def normal_bus_query_brand(can_recv, hyundai_probe, *, gm_probe=None, volvo_prob
   malformed = False
   reads = 0
   deadline = clock() + .12
+
+  def complete():
+    return (not malformed and NORMAL_BUS0_LAYOUT.items() <= received.items() and
+            any(key in received for key in CAMERA_STEERING_LAYOUT))
 
   def observe(**kwargs):
     nonlocal malformed, gm_malformed, reads
@@ -67,9 +110,9 @@ def normal_bus_query_brand(can_recv, hyundai_probe, *, gm_probe=None, volvo_prob
           length = len(frame.dat)
           gm_malformed |= frame.address in bus and bus[frame.address] != length
           bus[frame.address] = length
-        if key in NORMAL_BUS0_LAYOUT:
+        if (expected := NORMAL_BUS0_LAYOUT.get(key) or CAMERA_STEERING_LAYOUT.get(key)) is not None:
           length = len(frame.dat)
-          malformed |= length != NORMAL_BUS0_LAYOUT[key]
+          malformed |= length != expected
           received[key] = length
     return packets
 
@@ -77,11 +120,11 @@ def normal_bus_query_brand(can_recv, hyundai_probe, *, gm_probe=None, volvo_prob
     return 'hyundai'
   # Rejecting HKG or Ford does not reject GM. Finish the shared passive window
   # within its original budget even when an early frame excludes Ford.
-  while not (not malformed and received == NORMAL_BUS0_LAYOUT) and reads < 24 and clock() < deadline:
+  while not complete() and reads < 24 and clock() < deadline:
     if malformed and ((gm_probe is None and volvo_probe is None and tesla_probe is None) or gm_malformed):
       break
     observe(wait_for_one=True)
-  if not malformed and received == NORMAL_BUS0_LAYOUT and normal_bus0_queries():
+  if complete() and normal_bus0_queries():
     return 'ford'
   if gm_probe is not None and not gm_malformed and gm_probe(gm_received):
     return 'gm'

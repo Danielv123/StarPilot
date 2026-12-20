@@ -27,6 +27,8 @@ ACTION_POINTER_UP = 6
 MAX_INPUT_BYTES = 16 * 1024
 MAX_KEYCODES = 256
 DEFAULT_TOUCH_SOCKET = "/tmp/starpilot-starport-touch.sock"
+TOUCH_SETUP_DOT = (0.93, 0.90)  # where the car view asks for the one setup tap, normalized in the visible area
+TOUCH_SETUP_REACH = 0.12
 MEDIA_KEYS = {85: "play_pause", 87: "next", 88: "previous", 126: "play", 127: "pause"}
 
 
@@ -92,15 +94,46 @@ class TouchMapper:
     self.top = margin_height // 2 if content_top is None else content_top
     self.content_width, self.content_height = video_width - margin_width, video_height - margin_height
     self.pointer: int | None = None
-    self.content_space = bool(margin_width or margin_height) and self._same_shape(self.content_width, self.content_height) \
-      and not self._same_shape(video_width, video_height)
+    # The touch panel's area in the video: the visible area, or the full-width band when a side panel (split screen) is hidden.
+    self.panel_left, self.panel_top, self.panel_width, self.panel_height = self.left, self.top, self.content_width, self.content_height
+    if margin_width and not self._same_shape(self.content_width, self.content_height) and self._same_shape(video_width, self.content_height):
+      self.panel_left, self.panel_width = 0, video_width
+    self.content_space = bool(self.video_width - self.panel_width or margin_height) \
+      and self._same_shape(self.panel_width, self.panel_height) and not self._same_shape(video_width, video_height)
+    # Some head units report visible-video pixels, not their advertised touch size.
+    self.content_pixels = self.content_space
+    self.calibrating = False
+    self.calibrated: str | None = None
+    panel_margin_width, panel_margin_height = video_width - self.panel_width, video_height - self.panel_height
+    self.key = f"{self.touch_width}x{self.touch_height}@{video_width}x{video_height}-{panel_margin_width}x{panel_margin_height}"
+
+  def set_content(self, margin_width: int, margin_height: int, content_left: int, content_top: int) -> list[TouchEvent]:
+    """The car moved the visible area (split screen); the touch panel stays where it is."""
+    self.left, self.top = content_left, content_top
+    self.content_width, self.content_height = self.video_width - margin_width, self.video_height - margin_height
+    return self.reset()
 
   def _same_shape(self, width: int, height: int) -> bool:
     return abs(self.touch_width * height / (self.touch_height * width) - 1) < 0.02
 
+  def _calibrate(self, x: int, y: int) -> None:
+    """Read the setup tap both ways; the reading nearer the dot names the units."""
+    dx = (self.left - self.panel_left + TOUCH_SETUP_DOT[0] * self.content_width) / self.panel_width
+    dy = (self.top - self.panel_top + TOUCH_SETUP_DOT[1] * self.content_height) / self.panel_height
+    pixels = ((x / self.panel_width - dx) ** 2 + (y / self.panel_height - dy) ** 2) ** 0.5
+    panel = ((x / self.touch_width - dx) ** 2 + (y / self.touch_height - dy) ** 2) ** 0.5
+    exceeded = x > self.panel_width or y > self.panel_height
+    units = "touchscreen" if exceeded or panel < pixels else "pixels"
+    if (panel if units == "touchscreen" else pixels) > TOUCH_SETUP_REACH:
+      return  # not a tap on the dot: keep asking
+    self.content_pixels = units == "pixels"
+    self.calibrating, self.calibrated = False, units
+
   def _video_point(self, x: int, y: int) -> tuple[float, float]:
+    if self.content_pixels:
+      return self.panel_left + x, self.panel_top + y
     if self.content_space:
-      return self.left + x * self.content_width / self.touch_width, self.top + y * self.content_height / self.touch_height
+      return self.panel_left + x * self.panel_width / self.touch_width, self.panel_top + y * self.panel_height / self.touch_height
     return x * self.video_width / self.touch_width, y * self.video_height / self.touch_height
 
   def _normalize(self, x: int, y: int) -> tuple[float, float]:
@@ -136,8 +169,14 @@ class TouchMapper:
     index = int(one(fields, 2, 0) or 0)
     if not locations:
       return []
+    # Some head units start a single touch with pointer down.
+    pressed = action == ACTION_PRESS or (action == ACTION_POINTER_DOWN and len(locations) == 1)
+    if self.calibrating:
+      if pressed:
+        self._calibrate(locations[0][1], locations[0][2])
+      return []
     events: list[TouchEvent] = []
-    if action == ACTION_PRESS and self.pointer is None:
+    if pressed and self.pointer is None:
       pointer, x, y = locations[0]
       if self._inside(x, y):
         self.pointer = pointer
@@ -229,7 +268,7 @@ class TouchReceiver:
         kind, x, y = str(raw["kind"]), float(raw["x"]), float(raw["y"])
       except (ValueError, KeyError, TypeError):
         continue
-      if kind in ("down", "move", "up", "cancel") and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+      if kind in ("down", "move", "up", "cancel", "setup") and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
         events.append(TouchEvent(kind, x, y))
     return events
 

@@ -148,7 +148,8 @@ class TestTeslaScreenIntegration(unittest.TestCase):
             else:
               selected = start_card(screen_params(platform, marker, longitudinal=longitudinal, release=release))
             cp, ci = selected.CP, selected.CI
-            self.assertEqual(cp.safetyConfigs[0].safetyParam, (1536 if brake_option else 512) + int(cp.openpilotLongitudinalControl))
+            # Startup also admits the scroll speed sync frame (4096) on a car with the cable and StarPilot longitudinal.
+            self.assertEqual(cp.safetyConfigs[0].safetyParam, (1536 if brake_option else 512) + (4097 if cp.openpilotLongitudinalControl else 0))
             self.assertEqual(cp.alternativeExperience, 32)
             self.assertEqual(cp.openpilotLongitudinalControl, longitudinal and not release)
             self.assertTrue(cp.pcmCruise)
@@ -214,7 +215,8 @@ class TestTeslaScreenIntegration(unittest.TestCase):
               published = {}
               new_message = messaging.new_message
               def stamped_message(service, size=None, *, factory=new_message, stamp=now, **kwargs):
-                return factory(service, size, **({'logMonoTime': stamp} | kwargs))
+                kwargs.setdefault('logMonoTime', stamp)
+                return factory(service, size, **kwargs)
               with patch('openpilot.selfdrive.car.card.messaging.drain_sock_raw', return_value=[b'can']), \
                    patch('openpilot.selfdrive.car.card.can_capnp_to_list', return_value=[(now, incoming)]), \
                    patch('openpilot.selfdrive.car.card.time.monotonic_ns', return_value=now), \

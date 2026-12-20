@@ -33,12 +33,20 @@ def _wrap_display(text, measure, width):
 class AlertRenderer:
   def __init__(self, fonts: BitmapFonts):
     self.fonts = fonts
+    self.background_width: int | None = None
     self._position = BounceFilter(0, 0.1, 1 / 60, initialized=fonts.profile == Profile.COMPACT)
     self._alpha = FirstOrderFilter(0, 0.05, 1 / 60)
     self._lane_renderer: NativeAlertRenderer | None = None
     self._lane_visible = False
+    self._compact_layout_key = None
+    self._compact_pages = [[]]
+    self._page_started = 0.
     self._previous: OnroadAlert | None = None
     self.text_only_alert_names: frozenset[str] = frozenset()
+
+  @property
+  def fading(self) -> bool:
+    return self._lane_visible or self._previous is not None
 
   def _fit_size(self, text, role, size, width, letter_spacing=0):
     while size > 26 and self.fonts.measure(text, role, size, spacing=size * letter_spacing).width > width:
@@ -64,13 +72,16 @@ class AlertRenderer:
     text1, text2 = alert.text1, alert.text2
     if event_name == 'personalityChanged' and text1.lower().startswith('driving personality: '):
       text1, text2 = text1[len('driving personality: '):], 'Driving Personality'
-    alert = replace(alert, text1=DisplayText(tr(text1)), text2=DisplayText(tr(text2)))
+    if text1 or text2:
+      alert = replace(alert, text1=DisplayText(tr(text1)), text2=DisplayText(tr(text2)))
     if self.fonts.profile == Profile.COMPACT:
-      lane_event = event_name in ('preLaneChangeLeft', 'preLaneChangeRight', 'laneChangeBlocked', 'laneChange',
+      lane_event = event_name in ('preLaneChangeLeft', 'preLaneChangeRight', 'laneChangeBlocked', 'laneChange', 'turnLeft', 'turnRight',
                                                                     'steerTempUnavailable', 'steerTempUnavailableSilent')
       if lane_event or (self._lane_visible and alert.size == AlertSize.NONE):
         if self._lane_renderer is None:
           self._lane_renderer = NativeAlertRenderer()
+          self._lane_renderer.background_width = self.background_width
+          self._lane_renderer.content_inset = 8
         native = NativeAlert(alert.text1, alert.text2, size=list(AlertSize).index(alert.size),
                              status=2 if alert.critical else 1 if alert.user_prompt else 0,
                              visual_alert=alert.visual_alert, alert_type=alert.alert_type) if lane_event else None
@@ -84,6 +95,8 @@ class AlertRenderer:
         self._lane_visible = False
     compact_y = self._position.update(rect.y - 50 if alert.size == AlertSize.NONE else rect.y) \
       if self.fonts.profile == Profile.COMPACT else rect.y
+    if alert.size != AlertSize.NONE and self._previous is None:
+      self._compact_layout_key = None
     if alert.size == AlertSize.NONE:
       self._alpha.update(0)
       if self._alpha.x <= .01 or self._previous is None:
@@ -157,47 +170,61 @@ class AlertRenderer:
     event_name = alert.alert_type.split('/', 1)[0]
     height = rect.height
     solid_height = round(height * 0.2)
-    rl.draw_rectangle(int(rect.x), int(rect.y), int(rect.width), solid_height, color)
-    rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + solid_height), int(rect.width), int(height - solid_height),
+    shade_width = self.background_width or int(rect.width)
+    rl.draw_rectangle(int(rect.x), int(rect.y), shade_width, solid_height, color)
+    rl.draw_rectangle_gradient_v(int(rect.x), int(rect.y + solid_height), shade_width, int(height - solid_height),
                                  color, rl.Color(color.r, color.g, color.b, 0))
     text = tr(alert.text1).lower()
     subtitle = tr(alert.text2).lower()
     if event_name == 'personalityChanged' and text.startswith('driving personality: '):
       text = text.removeprefix('driving personality: ')
       subtitle = 'driving personality'
-    font_size = 82 if len(text) <= 12 else 70 if len(text) <= 16 else 54
-    text_x = rect.x + 18
-    available_width = rect.width - 36
-    while alert.size != AlertSize.FULL and font_size > 30 and self.fonts.measure(
-        text, FontRole.DISPLAY, font_size, spacing=-0.02 * font_size).width > available_width:
-      font_size -= 2
-    spacing = -0.02 * font_size
-    if alert.size == AlertSize.FULL:
-      # Match word wrapping and line spacing to measured glyph height, not nominal font size.
-      available_width = rect.width - 18
-      def wrapped(size):
-        return _wrap_display(text, lambda value: self.fonts.measure(value, FontRole.DISPLAY, size, spacing=-0.02 * size).width,
-                             available_width)
-      lines = wrapped(font_size)
-      while font_size > 26 and len(lines) * self.fonts.measure(text, FontRole.DISPLAY, font_size).height * .86 * .9 > rect.height - 12:
-        font_size -= 2
-        lines = wrapped(font_size)
-      spacing = -0.02 * font_size
-      y = animated_y - 4
-      for line in lines:
-        self.fonts.draw(line, FontRole.DISPLAY, font_size, text_x, y, title_color, spacing=spacing)
-        y += self.fonts.measure(line, FontRole.DISPLAY, font_size, spacing=spacing).height * 0.86 * 0.9
-      return
-    title_y = animated_y + 12
-    lines = [text]
-    bottom = title_y
-    for line in lines:
-      measured = self.fonts.measure(line, FontRole.DISPLAY, font_size, spacing=spacing)
-      x = text_x
-      self.fonts.draw(line, FontRole.DISPLAY, font_size, x, title_y, title_color, spacing=spacing)
-      bottom = title_y + measured.height
-      title_y += measured.height * .86 * .9
-    if subtitle:
-      subtitle_y = bottom - 4
-      self.fonts.draw(subtitle, FontRole.ROMAN, 36, text_x, subtitle_y,
-                      subtitle_color, spacing=36 * 0.025)
+    top = 2 if alert.size == AlertSize.FULL else 24
+    width, height = rect.width - 48, rect.height - top - 12
+    key = text, subtitle, width, height
+    if key != self._compact_layout_key:
+      self._compact_pages = self._layout_rows(text, subtitle, width, height)
+      self._compact_layout_key = key
+      self._page_started = rl.get_time() if len(self._compact_pages) > 1 else 0.
+    page = 0
+    if len(self._compact_pages) > 1:
+      page = int(max(0., rl.get_time() - self._page_started) / 4) % len(self._compact_pages)
+    for line, role, size, spacing, y in self._compact_pages[page]:
+      color = title_color if role == FontRole.DISPLAY else subtitle_color
+      self.fonts.draw(line, role, size, rect.x + 24, animated_y + top + y, color, spacing=spacing)
+
+  def _layout_rows(self, title, subtitle, width, height):
+    title_size = 82 if len(title) <= 12 else 70 if len(title) <= 16 else 54
+    subtitle_size = 36
+    while True:
+      rows = []
+      bottom = 0
+      for text, role, size, spacing in ((title, FontRole.DISPLAY, title_size, -0.02 * title_size),
+                                        (subtitle, FontRole.ROMAN, subtitle_size, 0.025 * subtitle_size)):
+        if not text:
+          continue
+        def measure(line, role=role, size=size, spacing=spacing):
+          return self.fonts.measure(line, role, size, spacing=spacing)
+        y = max(0, bottom - 4)
+        for paragraph in text.split('\n'):
+          lines = _wrap_display(paragraph, lambda line: measure(line).width, width) or [DisplayText('')]
+          for line in lines:
+            rows.append((line, role, size, spacing, y))
+            bottom = y + measure(line or ' ').height
+            y = bottom
+      if bottom <= height:
+        return [rows]
+      if title_size == 12:
+        # A translation longer than the entire screen still gets every line at reading size.
+        pages, page, offset = [], [], 0.
+        title_rows = [row for row in rows if row[1] == FontRole.DISPLAY]
+        for line, role, size, spacing, y in rows:
+          row_height = self.fonts.measure(line or ' ', role, size, spacing=spacing).height
+          if page and y - offset + row_height > height:
+            pages.append(page)
+            pin = title_rows if role == FontRole.ROMAN and title_rows and rows[len(title_rows)][4] + row_height <= height else []
+            page = pin.copy()
+            offset = y - (rows[len(title_rows)][4] if pin else 0.)
+          page.append((line, role, size, spacing, y - offset))
+        return [*pages, page]
+      title_size = max(12, title_size - 2)

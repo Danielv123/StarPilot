@@ -14,7 +14,10 @@ from typing import Protocol
 
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.starpilot.ui.weather import WeatherReading
-from openpilot.starpilot.ui.large_speed_geometry import ACTION_BOUNDS, LIMIT_RECTS, confirmation_bounds, confirmation_buttons
+from openpilot.starpilot.ui.large_speed_geometry import (GAP, HORIZON_ACTIVE_HEIGHT, HORIZON_CARD_HEIGHT, HORIZON_CARD_PAD_Y,
+                                                         HORIZON_CARD_WIDTH, HORIZON_SIGN_SCALE, LIMIT_RECTS,
+                                                         SOURCE_ROW_HEIGHT, confirmation_bounds, confirmation_buttons,
+                                                         cruise_scale, horizon_confirmation_buttons)
 from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice, OnroadAppearance
 from openpilot.starpilot.curve_speed.status import CurveObservation
 from openpilot.starpilot.conditional_mode.policy import ModeChoice
@@ -92,15 +95,12 @@ class SpeedLimitObservation:
   presentation_id: int | None = None
   status: str = ""
   action_enabled: bool = False
-  action_sequence_id: int = 0
-  action_status: str = ""
   source_readings: tuple[SourceReading, ...] = ()
   accepted_adjusted_limit_mps: float | None = None
   pending_adjusted_limit_mps: float | None = None
   presentation_adjusted_limit_mps: float | None = None
   override_basis: str = 'none'
   retained_override: bool = False
-  action_feedback: str = ''
   automatic_adoption_pending: bool = False
   pending_since_ns: int = 0
   last_received_speed_limit_mps: float | None = None
@@ -135,7 +135,8 @@ class OnroadAlert:
 
 
 def is_lane_change_notice(alert: OnroadAlert) -> bool:
-  return (alert.alert_type in ("preLaneChangeLeft/warning", "preLaneChangeRight/warning", "laneChange/warning") and
+  return (alert.alert_type in ("preLaneChangeLeft/warning", "preLaneChangeRight/warning", "laneChange/warning",
+                               "turnLeft/info", "turnRight/info") and
           alert.size in (AlertSize.SMALL, AlertSize.MID) and not alert.critical and not alert.user_prompt and alert.visual_alert == 0)
 
 
@@ -167,7 +168,8 @@ def conditional_lead_from_message(radar) -> ConditionalLead | None:
   """The caller supplies only a current display radar observation."""
   try:
     lead = radar.leadOne
-    if lead.status is not True:
+    present = getattr(lead, 'present', None)
+    if (lead.status if present is None else present) is not True:
       return None
     return ConditionalLead(float(lead.dRel), float(lead.vLead))
   except (AttributeError, TypeError, ValueError, OverflowError):
@@ -187,8 +189,14 @@ class OnroadState:
   show_slc_offset: bool = True
   experimental_available: bool = False
   experimental_enabled: bool = False
+  e2e_selected: bool | None = None
+  e2e_slowdown: str | None = None
+  extra_boost_active: bool = False
+  extra_boost_mps2: float | None = None
+  e2e_preview_slowdown: str | None = None
   torque_utilization: float = 0.0
   personality: int = 1
+  follow_dial: int = 0  # Tesla pre-AP cruise-stalk distance dial 1..7, 0 = not reported
   lead_detected: bool = False
   gas_pressed_override: bool = False
   right_hand_drive: bool = False
@@ -200,9 +208,12 @@ class OnroadState:
   aol_armed_at_stop: bool = False
   lateral_active: bool = False
   longitudinal_active: bool = False
+  initial_gas_handoff: bool = False
+  initial_aol_handoff: bool = False
   longitudinal_overridden: bool = False
   driver_override_active: bool = False
   stock_cruise_active: bool = False
+  stock_cruise_configured: bool = False
   slc_system_long_available: bool = False
   curve: CurveObservation | None = None
   show_curve_status: bool = False
@@ -220,9 +231,14 @@ class OnroadState:
   stock_confidence_source_stamp_ns: int | None = None
   stock_confidence_drive_frame: int | None = None
   model_confidence: float | None = None
+  model_confidence_engaged: bool = False
+  model_confidence_overriding: bool = False
   lead_indicator_source_fresh: bool = False
+  force_stop: bool = False  # Enhanced Stop is braking for, or holding at, a stop
   customization: dict = field(default_factory=default_document)
   wheel_acceleration: float | None = None
+  brake_lights: bool = False
+  wheel_rotation: float = 0.0
   torque_source_available: bool = True
   torque_drive_frame: int | None = None
   experimental_action_token: str = ""
@@ -246,8 +262,18 @@ class OnroadState:
   ford_rear_fog_on: bool = False
   ford_rear_fog_source_ns: int = 0
   slc_offset_schedule: OffsetSchedule | None = None
+  speed_display_offset_percent: float = 0.0
+  horizon_layout: bool = False
+  resume_kph: float | None = None
+
+  @property
+  def display_speed_mps(self) -> float | None:
+    return None if self.speed_mps is None else self.speed_mps * (1 + self.speed_display_offset_percent / 100)
 
   def __post_init__(self) -> None:
+    if (type(self.speed_display_offset_percent) not in (int, float) or
+        not math.isfinite(self.speed_display_offset_percent) or not -5 <= self.speed_display_offset_percent <= 5):
+      raise ValueError("Invalid speed display adjustment")
     if self.speed_mps is not None and (not math.isfinite(self.speed_mps) or self.speed_mps < 0):
       raise ValueError("Speed must be finite and nonnegative")
     if self.cruise_kph is not None and (not math.isfinite(self.cruise_kph) or self.cruise_kph < 0):
@@ -256,6 +282,8 @@ class OnroadState:
       raise ValueError("Torque utilization must be normalized")
     if type(self.torque_is_demand) is not bool:
       raise ValueError("Steering demand kind must be Boolean")
+    if type(self.follow_dial) is not int or not 0 <= self.follow_dial <= 7:
+      raise ValueError("Follow dial must be a position 1..7 or 0")
     if not 0 <= self.personality <= 2:
       raise ValueError("Personality must be aggressive, standard, or relaxed")
     if self.stopped_duration_s is not None and (type(self.stopped_duration_s) is not int or self.stopped_duration_s <= 0):
@@ -283,8 +311,7 @@ def manual_slc_confirmation(profile: Profile, state: OnroadState) -> bool:
               obs.pending_speed_limit_mps is not None and obs.pending_speed_limit_mps > 0 and
               obs.session_id and obs.decision_id and obs.decision_id > 0 and
               obs.presentation_id is not None and obs.presentation_id > 0 and
-              placement(state.customization, profile, widget)['enabled'] and
-              placement(state.customization, profile, 'speed_limit_actions')['enabled'])
+              placement(state.customization, profile, widget)['enabled'])
 
 
 def slc_accept_available(state: OnroadState) -> bool:
@@ -294,22 +321,21 @@ def slc_accept_available(state: OnroadState) -> bool:
                not obs.automatic_adoption_pending))
 
 
-def slc_action_bounds(profile: Profile, state: OnroadState):
-  dx, dy = offset(state.customization, profile, 'speed_limit_actions')
-  return tuple((left + dx, top + dy, right + dx, bottom + dy) for left, top, right, bottom in ACTION_BOUNDS[profile])
-
-
 def slc_controls(profile: Profile, state: OnroadState) -> tuple[SlcControl, ...]:
   if manual_slc_confirmation(profile, state) and state.slc_prompt_open:
     obs = state.speed_limit
     bounds = speed_limit_bounds(profile, state)
     if bounds is None:
       return ()
+    if profile == Profile.LARGE:
+      areas = horizon_confirmation_buttons(bounds, scale=horizon_card(state).scale)
+    else:
+      areas = confirmation_buttons(profile, bounds)
     return tuple(SlcControl(SlcUiRequest(kind, obs.session_id or '', obs.decision_id or 0,
                                         obs.presentation_id or 0, obs.pending_speed_limit_mps or 0), label, area,
                             kind == SlcActionKind.REJECT or slc_accept_available(state))
                  for kind, label, area in zip((SlcActionKind.ACCEPT, SlcActionKind.REJECT), ('Accept', 'Reject'),
-                                             confirmation_buttons(profile, bounds), strict=True))
+                                             areas, strict=True))
   return ()
 
 
@@ -320,12 +346,25 @@ def slc_action_occludes(profile: Profile, state: OnroadState, bounds) -> bool:
   return False
 
 
+def horizon_wheel_center(state):
+  dx, dy = offset(state.customization, Profile.LARGE, 'steering_wheel')
+  if dx or dy:
+    saved = placement(state.customization, Profile.LARGE, 'steering_wheel')
+    size, _ = widget_size(state.customization, Profile.LARGE, 'steering_wheel')
+    return saved['x'] + state.viewport_width - 1860 + size / 2, saved['y'] + size / 2
+  return (145 if state.right_hand_drive else state.viewport_width - 145), 920
+
+
 def _inside_widget(x, y, state, widget, bounds):
   if not placement(state.customization, Profile.LARGE, widget)["enabled"]:
     return False
   dx, dy = offset(state.customization, Profile.LARGE, widget)
   left, top, right, bottom = bounds
   if widget == "steering_wheel":
+    if state.horizon_layout:
+      cx, cy = horizon_wheel_center(state)
+      radius = widget_size(state.customization, Profile.LARGE, widget)[0] / 2
+      return abs(x - cx) <= radius and abs(y - cy) <= radius
     left += state.viewport_width - 1860
     size, _ = widget_size(state.customization, Profile.LARGE, widget)
     right, bottom = left + size, top + size
@@ -336,23 +375,66 @@ def _inside_widget(x, y, state, widget, bounds):
 SIGN_PADDING = {Profile.LARGE: (19, 26), Profile.COMPACT: (12, 8)}
 
 
+@dataclass(frozen=True)
+class HorizonCard:
+  rect: tuple[float, float, float, float]  # x, y, width, height of the background
+  visible: bool  # False when the card holds nothing; rect still anchors the stop sign
+  slot: tuple[float, float, float, float] | None  # left, top, right, bottom of the sign or its notice
+  sign_scale: float
+  sources: tuple[float, float, float, float] | None
+  separate_sources: bool
+  scale: float
+  opacity: int
+
+
+def horizon_card(state) -> HorizonCard:
+  """Tight standalone 240x252 SLC card (MAX remains paired with current speed)."""
+  from openpilot.starpilot.ui.large_speed_geometry import cruise_opacity
+  from openpilot.starpilot.ui.unified_speed_presentation import displayed_limit_mps
+  saved = placement(state.customization, Profile.LARGE, 'cruise_limits')
+  s = cruise_scale(saved)
+  confirming = manual_slc_confirmation(Profile.LARGE, state)
+  sign = bool(saved['enabled'] and (displayed_limit_mps(state.speed_limit) is not None or confirming) and
+              (state.appearance.show_speed_limit_sign or state.speed_limit.action_enabled))
+  sources = state.customization.get('speedSources') is True
+  separate = sources and state.customization.get('speedSourcesCard') is True
+  visible = sign or sources
+  card_w = HORIZON_CARD_WIDTH * s
+  src_h = SOURCE_ROW_HEIGHT * s if sources else 0.
+  base_h = HORIZON_CARD_HEIGHT * s if sign or not sources else 0.
+  card_h = base_h + (src_h if sources and not separate else 0.)
+  total_h = card_h + (GAP * s + src_h if separate else 0.)
+  x = max(30., min(float(saved['x']), state.viewport_width - 30 - card_w))
+  y = max(30., min(float(saved['y']), 1080. - 30 - total_h)) if state.horizon_layout else max(30., float(saved['y']))
+  slot = (x, y + HORIZON_CARD_PAD_Y * s, x + card_w, y + (HORIZON_CARD_PAD_Y + HORIZON_ACTIVE_HEIGHT) * s) if sign else None
+  row = ((x, y + card_h + GAP * s, card_w, src_h) if separate else (x + 12 * s, y + base_h, card_w - 24 * s, src_h)) if sources else None
+  return HorizonCard((x, y, card_w, card_h), visible, slot, HORIZON_SIGN_SCALE * s, row, separate, s, cruise_opacity(saved))
+
+
+def large_set_speed_shown(state: OnroadState) -> bool:
+  return state.customization.get('showMaxSpeed', True) is not False
+
+
 def speed_limit_bounds(profile: Profile, state: OnroadState) -> tuple[float, float, float, float] | None:
   from openpilot.starpilot.ui.unified_speed_presentation import displayed_limit_mps
-  if (displayed_limit_mps(state.speed_limit) is None or
+  confirming = manual_slc_confirmation(profile, state)
+  if (displayed_limit_mps(state.speed_limit) is None and not confirming or
       not state.appearance.show_speed_limit_sign and not state.speed_limit.action_enabled):
     return None
   widget = 'speed_limit' if profile == Profile.COMPACT else 'cruise_limits'
   saved = placement(state.customization, profile, widget)
   if not saved['enabled']:
     return None
-  if manual_slc_confirmation(profile, state):
+  if profile == Profile.LARGE:
+    return horizon_card(state).slot
+  if confirming:
     bounds = confirmation_bounds(profile, saved['x'], saved['y'], opened=state.slc_prompt_open)
   else:
     x, y, width, height = LIMIT_RECTS[profile]
     dx, dy = offset(state.customization, profile, widget)
     top, bottom = SIGN_PADDING[profile]
     bounds = x + dx - 12, y + dy - top, x + dx + width + 12, y + dy + height + bottom
-    if profile == Profile.COMPACT and bounds[1] < 12:
+    if bounds[1] < 12:
       shift = 12 - bounds[1]
       bounds = bounds[0], bounds[1] + shift, bounds[2], bounds[3] + shift
   return bounds
@@ -364,6 +446,9 @@ def personality_bounds(profile: Profile, state: OnroadState) -> tuple[float, flo
     return None
   width, height = widget_size(state.customization, profile, 'following_distance')
   x, y = position['x'], position['y']
+  if profile == Profile.LARGE and state.horizon_layout and offset(state.customization, profile, 'following_distance') == (0, 0):
+    cx = state.viewport_width - 148 if state.right_hand_drive else 148
+    return cx - width / 2, 920 - height / 2, cx + width / 2, 920 + height / 2
   if profile == Profile.LARGE and state.right_hand_drive:
     widgets = PROFILES['large']['widgets']
     monitor = placement(state.customization, profile, 'driver_monitor')
@@ -387,6 +472,7 @@ class OnroadInput:
     self._sign_press: tuple[tuple, tuple] | None = None
     self._personality_press: tuple[float, float, int | None, tuple] | None = None
     self._prompt: tuple | None = None
+    self.rail_target: Callable | None = None
 
   def _pending_context(self, state: OnroadState) -> tuple | None:
     obs = state.speed_limit
@@ -397,14 +483,17 @@ class OnroadInput:
   def _personality_target(self, state: OnroadState) -> tuple | None:
     if (not state.camera_available or state.quick_select_open or
         state.alert.size != AlertSize.NONE and not is_personality_notice(state.alert) or
+        state.stock_cruise_active or state.stock_cruise_configured or
         self.profile == Profile.COMPACT and state.reversing and state.appearance.camera_view != CameraViewChoice.NONE):
       return None
-    return personality_bounds(self.profile, state)
+    bounds = personality_bounds(self.profile, state)
+    return self.rail_target(bounds) if self.rail_target else bounds
 
   def present(self, state: OnroadState) -> OnroadState:
-    if self._prompt != self._pending_context(state):
+    if self._prompt is not None and self._prompt != self._pending_context(state):
       self._prompt = None
-    return replace(state, slc_prompt_open=self._prompt is not None)
+    opened = self._prompt is not None
+    return state if state.slc_prompt_open == opened else replace(state, slc_prompt_open=opened)
 
   @property
   def pressed_action(self):
@@ -556,8 +645,6 @@ def speed_limit_from_message(message: SlcStateMessage | None) -> SpeedLimitObser
                                  session_id=message.sessionId, decision_id=message.decisionId if live or message.hasPending else None,
                                  presentation_id=message.presentationId if live or message.hasPending else None, status=message.status,
                                  action_enabled=bool(getattr(message, "enabled", False)),
-                                 action_sequence_id=int(getattr(message, "actionSequenceId", 0)),
-                                 action_status=str(getattr(message, "actionStatus", "")),
                                  automatic_adoption_pending=bool(getattr(message, 'automaticAdoptionPending', False)),
                                  pending_since_ns=int(getattr(message, 'pendingSinceMonoTime', 0)),
                                  last_received_speed_limit_mps=getattr(message, 'lastReceivedSpeedLimit', 0) or None,

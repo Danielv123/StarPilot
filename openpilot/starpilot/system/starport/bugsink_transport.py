@@ -1,8 +1,10 @@
 """Acknowledged, retryable delivery to the device's Android Auto Bugsink project."""
 
+import gzip
 import hashlib
 import json
 import os
+import re
 from datetime import UTC, datetime
 import urllib.error
 import urllib.parse
@@ -56,8 +58,10 @@ class Sender:
     if len(data) > MAX_EVENT_BYTES:
       print(json.dumps({"event": "bugsink_delivery_failed", "reason": "event_too_large"}), flush=True)
       return False
-    request = urllib.request.Request(self.endpoint, data=data, headers={"Content-Type": "application/json", "User-Agent": self.client,
-      "X-Sentry-Auth": f"Sentry sentry_version=7,sentry_client={self.client},sentry_key={self.key}"})
+    # Gzip the body at the fastest level; Bugsink decompresses it on receipt.
+    data = gzip.compress(data, compresslevel=1)
+    request = urllib.request.Request(self.endpoint, data=data, headers={"Content-Type": "application/json", "Content-Encoding": "gzip",
+      "User-Agent": self.client, "X-Sentry-Auth": f"Sentry sentry_version=7,sentry_client={self.client},sentry_key={self.key}"})
     try:
       with self.opener.open(request, timeout=HTTP_TIMEOUT_S) as response:
         accepted = json.loads(response.read(4096))
@@ -68,6 +72,22 @@ class Sender:
       return False
 
 
+GITHUB_REPO = re.compile(r"(?:(?:https?|ssh|git)://)?(?:[^@/\s]+@)?github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?", re.IGNORECASE)
+OFFICIAL_REPOS = ("starpilothq/starpilot", "starpilothq/openpilot")  # GitHub redirects the old name
+
+
+def repo_name(origin) -> str:
+  """owner/name of a GitHub remote; never the raw URL, which can carry credentials."""
+  if not isinstance(origin, str) or not origin.strip():
+    return "unknown"
+  match = GITHUB_REPO.fullmatch(origin.strip())
+  return match.group(1) if match else "other"
+
+
+def is_official_repo(repo) -> bool:
+  return isinstance(repo, str) and repo.lower() in OFFICIAL_REPOS
+
+
 def device_metadata():
   values = {"device_id": os.getenv("DONGLE_ID", "unknown"), "commit": os.getenv("GIT_COMMIT", "unknown")}
   try:
@@ -75,7 +95,7 @@ def device_metadata():
     from openpilot.common.params import Params
     from openpilot.common.version import get_build_metadata
     build = get_build_metadata()
-    values.update(commit=build.openpilot.git_commit, branch=build.channel)
+    values.update(commit=build.openpilot.git_commit, branch=build.channel, repo=repo_name(build.openpilot.git_origin))
     values.update(device_id=Params().get("DongleId") or values["device_id"], device=HARDWARE.get_device_type())
   except Exception:
     pass

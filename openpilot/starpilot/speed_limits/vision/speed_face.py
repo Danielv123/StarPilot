@@ -39,8 +39,8 @@ def bounds(np, box):
 
 
 def crop(np, cv2, rgb256, box):
-  if (rgb256.shape != (3, 256, 256) or rgb256.dtype != np.float32 or not np.isfinite(rgb256).all() or
-      rgb256.min() < 0 or rgb256.max() > 1):
+  # Require both bounds since NumPy min/max propagate NaN.
+  if (rgb256.shape != (3, 256, 256) or rgb256.dtype != np.float32 or not (0 <= rgb256.min() and rgb256.max() <= 1)):
     raise ValueError('Expected owned detector RGB256 float32 unit tensor')
   region = bounds(np, box)
   if region is None:
@@ -57,18 +57,31 @@ def crop(np, cv2, rgb256, box):
   return np.ascontiguousarray(np.clip(result, 0, 1).transpose(2, 0, 1))
 
 
+def _context_image(rgb256):
+  if cv2 is None:
+    raise RuntimeError('OpenCV is required for vision inference')
+  return cv2.merge(np.rint(rgb256 * np.float32(255)).astype(np.uint8))
+
+
 def warning_context_box(rgb256, box):
+  return _warning_context_box(_context_image(rgb256), box)
+
+
+def _warning_context_box(image, box):
+  if cv2 is None:
+    raise RuntimeError('OpenCV is required for vision inference')
   from openpilot.starpilot.speed_limits.vision import model
 
-  image = np.rint(rgb256.transpose(1, 2, 0) * np.float32(255)).astype(np.uint8)
   hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
-  hue, saturation, value = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-  mask = ((hue >= model.REGULATORY_YELLOW_HUE_MIN) & (hue <= model.REGULATORY_YELLOW_HUE_MAX) &
-          (saturation >= model.REGULATORY_YELLOW_SAT_MIN) & (value >= model.REGULATORY_YELLOW_VALUE_MIN)).astype(np.uint8)
+  mask = cv2.inRange(hsv, (model.REGULATORY_YELLOW_HUE_MIN, model.REGULATORY_YELLOW_SAT_MIN, model.REGULATORY_YELLOW_VALUE_MIN),
+                     (model.REGULATORY_YELLOW_HUE_MAX, 255, 255))
   contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
   center = (float((box[0] + box[2]) / 2), float((box[1] + box[3]) / 2))
   matches = []
   for contour in contours:
+    x, y, width, height = cv2.boundingRect(contour)
+    if not (x < box[0] and y < box[1] and x + width > box[2] and y + height > box[3]):
+      continue
     hull = cv2.convexHull(contour)
     if (hull <= 0).any() or (hull >= 255).any():
       continue
@@ -82,9 +95,7 @@ def warning_context_box(rgb256, box):
         not (top[1] < min(left[1], right[1]) and bottom[1] > max(left[1], right[1]) and
              left[0] < min(top[0], bottom[0]) and right[0] > max(top[0], bottom[0]))):
       continue
-    x, y, width, height = cv2.boundingRect(hull)
-    if (cv2.pointPolygonTest(quad, center, False) >= 0 and
-        x < box[0] and y < box[1] and x + width > box[2] and y + height > box[3]):
+    if cv2.pointPolygonTest(quad, center, False) >= 0:
       outline = cv2.approxPolyDP(contour, .02 * cv2.arcLength(contour, True), True)
       matches.append(np.asarray([x, y, x + width, y + height], np.float32)
                      if len(outline) == 4 and cv2.isContourConvex(outline) else None)
@@ -92,7 +103,12 @@ def warning_context_box(rgb256, box):
 
 
 def inset_context_box(rgb256, box):
-  image = np.rint(rgb256.transpose(1, 2, 0) * np.float32(255)).astype(np.uint8)
+  return _inset_context_box(_context_image(rgb256), box)
+
+
+def _inset_context_box(image, box):
+  if cv2 is None:
+    raise RuntimeError('OpenCV is required for vision inference')
   edges = cv2.Canny(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), 30, 90)
   edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
   contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -164,11 +180,10 @@ class SpeedFaceVerifier:
     self.net = None
 
   def capture_blob(self, blob):
-    if (blob.shape != (1, 3, 256, 256) or blob.dtype != np.float32 or not np.isfinite(blob).all() or
-        blob.min() < 0 or blob.max() > 1 or self._regions >= 2):
+    if (blob.shape != (1, 3, 256, 256) or blob.dtype != np.float32 or not (0 <= blob.min() and blob.max() <= 1) or self._regions >= 2):
       raise ValueError('Invalid current detector region')
     self._regions += 1
-    self._blob = np.ascontiguousarray(blob[0]).copy()
+    self._blob = blob[0].copy(order="C")
     self._blob.flags.writeable = False
 
   def remember(self, candidate, raw_xywh, dense_id):
@@ -179,6 +194,14 @@ class SpeedFaceVerifier:
       raise ValueError('Invalid detector proposal geometry')
     box = np.concatenate([raw[:2] - raw[2:] / 2, raw[:2] + raw[2:] / 2])
     self._proposals.setdefault(candidate, []).append((self._blob, box, int(dense_id)))
+
+  def remember_box(self, candidate, detector_xyxy):
+    """Bind an external proposal to its real detector-space box."""
+    if self._blob is None:
+      raise ValueError('Missing detector region binding')
+    box = np.asarray(detector_xyxy, dtype=np.float32)
+    bounds(np, box)
+    self._proposals.setdefault(candidate, []).append((self._blob, box, None))
 
   def reject_once(self, candidate):
     if self._checked or candidate[1] != 0:
@@ -191,16 +214,19 @@ class SpeedFaceVerifier:
     patch = crop(np, cv2, blob, box)
     if patch is None:
       return False
-    context_box = warning_context_box(blob, box)
+    image = _context_image(blob)
+    context_box = _warning_context_box(image, box)
     inset = None
     if context_box is None:
-      inset = inset_context_box(blob, box)
+      inset = _inset_context_box(image, box)
       context_box = inset
     if context_box is not None:
       patch = crop(np, cv2, blob, context_box)
     started = time.monotonic()
     self.last_forward_count += 1
     try:
+      if self.net is None:
+        raise RuntimeError('The speed-face verifier is closed')
       self.net.setInput(patch[None])
       output = self.net.forward(['speed_face_logit'])[0]
       if output.shape != (1, 1) or output.dtype != np.float32 or not np.isfinite(output).all():

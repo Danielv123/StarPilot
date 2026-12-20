@@ -17,6 +17,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.starpilot.lateral.controller_selection import ControllerMode
 from openpilot.starpilot.lateral.torque_extension import selected_policy
 from openpilot.starpilot.lateral.torque_shaping import INTERP_SPEEDS, KP_INTERP, KP
+from openpilot.starpilot.lateral.generic_torque_policy import GenericTorquePolicy
 from openpilot.starpilot.lateral.genesis_g70_policy import supported_cp
 from openpilot.starpilot.lateral import genesis_g70_policy
 
@@ -71,8 +72,8 @@ def test_exact_vehicle_admission_and_upstream_gains():
     assert native.pid._k_i[1] == [0.15]
   other_cp, other, _ = controller_for(CAR.GENESIS_G70)
   assert not supported_cp(other_cp)
-  assert selected_policy(other) is None
-  assert other.pid._k_i[1] == [0.15]
+  assert isinstance(selected_policy(other), GenericTorquePolicy)
+  assert other.pid._k_i[1] == [0.35]
   non_torque = cp.as_reader().as_builder()
   non_torque.lateralTuning.init('pid')
   assert not supported_cp(non_torque)
@@ -173,7 +174,7 @@ def test_center_measurement_damping_gates(mph, desired, measured, jerk, expected
 @pytest.mark.parametrize('direction', (-1., 1.))
 def test_center_measurement_damping_update_and_recovery(direction):
   _, controller, vm = controller_for()
-  cs = SimpleNamespace(vEgo=65. * .44704, steeringAngleDeg=0., steeringPressed=False)
+  cs = SimpleNamespace(vEgo=65. * .44704, steeringAngleDeg=0., steeringPressed=False, leftBlinker=False, rightBlinker=False)
   params = log.VehicleParameters.new_message(angleOffsetDeg=0., roll=0.)
   controller.update(True, cs, vm, params, False, 0., False, .2)
   cs.steeringAngleDeg = -direction * .5
@@ -209,7 +210,7 @@ def test_center_damping_isolated_to_selected_g70(car):
   cp, controller, vm = controller_for(car)
   if car == CAR.GENESIS_G70_2020:
     controller = LatControlTorque(cp.as_reader(), interfaces[car](cp), .01, controller_mode=ControllerMode.STANDARD)
-  cs = SimpleNamespace(vEgo=65. * .44704, steeringAngleDeg=0., steeringPressed=False)
+  cs = SimpleNamespace(vEgo=65. * .44704, steeringAngleDeg=0., steeringPressed=False, leftBlinker=False, rightBlinker=False)
   params = log.VehicleParameters.new_message(angleOffsetDeg=0., roll=0.)
   with patch.object(genesis_g70_policy, 'get_genesis_g70_center_measurement_damping_gain', side_effect=AssertionError('Wrong vehicle policy')):
     controller.update(True, cs, vm, params, False, 0., False, .2)

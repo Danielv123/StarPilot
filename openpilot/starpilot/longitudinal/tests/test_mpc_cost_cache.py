@@ -32,6 +32,7 @@ class SolverRecorder:
   def reset(self):
     self.resets += 1
     self.costs.clear()
+    assert self.native is not None
     return self.native.reset()
 
   def cost_set(self, stage, field, data):
@@ -45,6 +46,12 @@ class SolverRecorder:
 
 
 class AlwaysWriteMpc(long_mpc.LongitudinalMpc):
+  def run(self):
+    for i in range(long_mpc.N):
+      self.solver.set(i, 'yref', self.yref[i])
+    self.solver.set(long_mpc.N, 'yref', self.yref[-1, :long_mpc.COST_E_DIM])
+    return super().run()
+
   def set_cost_weights(self, cost_weights, constraint_cost_weights):
     self._cached_cost_weights = None
     super().set_cost_weights(cost_weights, constraint_cost_weights)

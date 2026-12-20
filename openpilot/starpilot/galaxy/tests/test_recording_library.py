@@ -1,5 +1,6 @@
 import os
 import errno
+import fcntl
 import io
 import tarfile
 import http.client
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from openpilot.common.test import require_value
 from openpilot.starpilot.galaxy.drive_history import DriveHistory
 from openpilot.starpilot.galaxy.recording_library import RecordingLibrary, attribute
 from openpilot.starpilot.galaxy.recording_media import RecordingMediaChanged, VerifiedRoute
@@ -179,12 +181,44 @@ class RecordingLibraryTest(unittest.TestCase):
     self.library.action({'action': 'delete-all', 'confirmed': True, 'includePreserved': True}, permitted=lambda: True)
     self.assertFalse(self.segment.exists())
 
+  def test_bulk_delete_ignores_display_limit_and_corrupt_media_but_skips_busy_routes(self):
+    self.library = RecordingLibrary(DriveHistory(self.root, max_segments_per_route=1, max_segments=1, max_routes=1))
+    tail = self.root / f'{ROUTE}--1'
+    tail.mkdir()
+    (tail / 'rlog.zst').touch()
+    busy = self.root / '00000043--abcdef1234--1'
+    busy.mkdir()
+    (busy / 'rlog.lock').touch()
+    busy_sibling = self.root / '00000043--abcdef1234--0'
+    busy_sibling.mkdir()
+    (busy_sibling / 'qlog.zst').touch()
+    unrelated = self.root / 'other-file'
+    unrelated.write_text('keep')
+    link = self.root / '00000044--abcdef1234--0'
+    link.symlink_to(busy_sibling, target_is_directory=True)
+    replayed = self.root / '00000045--abcdef1234--0'
+    replayed.mkdir()
+    fd = os.open(replayed, os.O_RDONLY)
+    self.addCleanup(os.close, fd)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    self.assertTrue(self.library.history.snapshot()['scanIncomplete'])
+    cleared = []
+    result = self.library.action({'action': 'delete-all', 'confirmed': True, 'includePreserved': True},
+                                 permitted=lambda: True, before_delete=cleared.append)
+    self.assertEqual(result, {'saved': True, 'deleted': 1, 'skipped': 3})
+    self.assertEqual(cleared, [ROUTE])
+    self.assertFalse(self.segment.exists())
+    self.assertFalse(tail.exists())
+    self.assertTrue(busy.exists() and busy_sibling.exists() and replayed.exists())
+    self.assertTrue(link.is_symlink())
+    self.assertEqual(unrelated.read_text(), 'keep')
+
   def test_log_archive_contents_and_changed_sources(self):
     lease = self.library.open_archive(ROUTE, permitted=lambda: True)
     try:
       with tarfile.open(fileobj=io.BytesIO(os.pread(lease.video_fd, lease.size, 0))) as archive:
         self.assertEqual(archive.getnames(), [ROUTE + '--0/rlog.zst'])
-        self.assertEqual(archive.extractfile(archive.getnames()[0]).read(), b'log')
+        self.assertEqual(require_value(archive.extractfile(archive.getnames()[0])).read(), b'log')
       self.assertTrue(lease.source.current())
       (self.segment / 'rlog.lock').touch()
       self.assertFalse(lease.source.current())
@@ -239,7 +273,7 @@ class RecordingLibraryTest(unittest.TestCase):
       status, body, _ = request(f'/api/recordings/logs/{ROUTE}', cookie=cookie)
       self.assertEqual(status, 200)
       with tarfile.open(fileobj=io.BytesIO(body)) as archive:
-        self.assertEqual(archive.extractfile(ROUTE + '--0/rlog.zst').read(), b'log')
+        self.assertEqual(require_value(archive.extractfile(ROUTE + '--0/rlog.zst')).read(), b'log')
       parked = False
       self.assertEqual(request('/api/recordings/action', {'action': 'delete', 'routeId': ROUTE, 'confirmed': True}, cookie)[0], 409)
       self.assertTrue(self.segment.exists())

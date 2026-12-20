@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.render_target import load_render_target
 
 from openpilot.starpilot.ui.device_state import DeviceState
 from openpilot.starpilot.ui.display_preferences import MASTER, SCREEN_OFF, SCREEN_OFF_DESCRIPTION
@@ -52,7 +53,7 @@ def reference_models_page(scene: str) -> FeatureSettingsState:
           "activeSmallModel": "rdf4", "activeBigModel": "", "randomizer": False, "summary": {"installed": 2, "total": 101},
           "capabilities": dict.fromkeys(("select", "download", "downloadAll", "cancel", "refresh", "favorites", "delete",
                                           "randomizer", "exclusions"), True),
-          "models": [model("rdf4", "Regret Driven Framework V4 👀📡", installed=True, selectable=True, builtin=True),
+          "models": [model("ch3", "Scarab", installed=True, selectable=True, builtin=True),
                      model("wd40", "WD40", installed=True, selectable=True, userFavorite=True, communityFavorite=True),
                      model("tr16", "TR16 👀📡"), model("cinque", "Cinque Terre", requiresGpu=True)]}
   page = {"settings_models": "models", "settings_models_catalog": "models:catalog", "settings_models_pick": "models:pick:small"}[scene]
@@ -122,7 +123,7 @@ def reference_feature_scene(scene: str) -> tuple[Destination, str, FeatureSettin
   elif scene == "settings_pip":
     rows = (boolean("pip:enabled", "On"), boolean("pip:blinker", "Off"), number, reset,
             FeatureRow("", "Camera availability", "No fresh cabin frame", reason="Check the live crop preview while parked"))
-    destination, field, page, title = Destination.APPEARANCE, "appearance", "pip", "Blind Spot Camera & Preview"
+    destination, field, page, title = Destination.APPEARANCE, "appearance", "pip", "Adj Spot Camera & Preview"
   else:
     rows = (boolean("enabled_off", "Off"), boolean("enabled_on", "On"),
             boolean("disabled_off", "Off", available=False), boolean("disabled_on", "On", available=False),
@@ -229,7 +230,7 @@ def main() -> None:
             rl.clear_background(rl.BLACK)
             views.render(scene)
             rl.end_texture_mode()
-          image = rl.load_image_from_texture(target.texture)
+          image = load_render_target(target)
           try:
             rl.image_format(image, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
             rl.image_flip_vertical(image)

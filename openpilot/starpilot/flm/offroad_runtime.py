@@ -11,8 +11,14 @@ from openpilot.starpilot.flm.offroad_store import RouteScope, startup_row
 from openpilot.starpilot.flm.offroad_surface import RouteSurfaceEffects, STOP_REASONS, stop_marker
 
 
+class VehicleIdentityUnavailable(ValueError):
+  def __init__(self, review_key):
+    super().__init__('vehicle_identity_unavailable')
+    self.review_key = review_key
+
+
 def configuration_data(cp, ci, controller, params, *, manual_status):
-  from opendbc.car.vin import VIN_UNKNOWN, is_valid_vin
+  from openpilot.starpilot.flm.vehicle_identity import REGISTRATION_KEY, identity_keys, persistent_unit
   from openpilot.starpilot.flm.runtime_adapter_registry import (
     selected_descriptor,
     baseline_values,
@@ -24,8 +30,8 @@ def configuration_data(cp, ci, controller, params, *, manual_status):
   from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, LEGACY_KEYS, MAX_DOCUMENT_BYTES, parse_document, interpret_legacy
   from openpilot.starpilot.saved_source import read_saved
 
-  if manual_status not in ('not_configured', 'configured') or not is_valid_vin(str(cp.carVin)) or str(cp.carVin) == VIN_UNKNOWN:
-    raise ValueError('Known vehicle and valid manual coordinate settings required')
+  if manual_status not in ('not_configured', 'configured'):
+    raise ValueError('Valid manual coordinate settings required')
   descriptor = selected_descriptor(cp, ci, controller)
   if descriptor is None or descriptor.domain not in ('torque', 'torque_pid'):
     raise ValueError('Actual registered torque controller required')
@@ -42,13 +48,14 @@ def configuration_data(cp, ci, controller, params, *, manual_status):
         'TurnAssist',
         'SteeringDelayPreferences',
         *LEGACY_KEYS,
+        *identity_keys(cp),
       )
     )
   )
   snapshots = tuple((key, read_saved(params, key, MAX_DOCUMENT_BYTES)) for key in keys)
-  if any(not value[1] for _, value in snapshots):
+  if any(not value[1] for key, value in snapshots if key != REGISTRATION_KEY):
     raise ValueError('Unreadable saved steering settings')
-  raw = {key: value[0] for key, value in snapshots}
+  raw = {key: value[0] if value[1] else None for key, value in snapshots}
   if raw['OpenpilotEnabledToggle'] != b'1' or raw['SafeMode'] not in (None, b'0'):
     raise ValueError('Main controls disabled or Safe Mode selected')
   if raw['TurnAssist'] not in (None, b'0', b'1'):
@@ -64,8 +71,8 @@ def configuration_data(cp, ci, controller, params, *, manual_status):
   if document is not None:
     profile = parse_document(document).get(str(cp.carFingerprint))
     if profile is not None:
-      if profile.flm is not None or profile.geometry is not None and profile.geometry.learning == 'force_off':
-        raise ValueError('Manual or explicitly disabled tuning selected')
+      if profile.active_legacy_flm:
+        raise ValueError('saved_gm_flm_profile_blocks_learning')
       if profile.manual_coordinates is not None:
         from openpilot.starpilot.flm.manual_coordinates import selected_manual
         selected_manual(cp, params)
@@ -104,14 +111,21 @@ def configuration_data(cp, ci, controller, params, *, manual_status):
   if not 1 <= len(reset) <= 64 or reset.strip('0123456789abcdef'):
     raise ValueError('Invalid reset generation')
   # Settings identity only. It does not describe current physical calibration.
-  epoch = digest(('persistent_vehicle_source_v1', descriptor.cp_sha256, tuple((k, None if raw[k] is None else raw[k].hex()) for k in keys
-    if k != 'SteeringDelayPreferences' or raw[k] is not None), str(cp.carVin)))
+  unit = persistent_unit(cp, raw)
+  sources = tuple((key, None if value is None else value.hex())
+                  for key, value in ((name, raw[name]) for name in keys)
+                  if key != 'SteeringDelayPreferences' or value is not None)
+  epoch = digest(('persistent_vehicle_source_v1', descriptor.cp_sha256, sources, str(cp.carVin) if unit is None else unit))
   numeric = baseline_values(controller)
+  if tuple((key, read_saved(params, key, MAX_DOCUMENT_BYTES)) for key in keys) != snapshots:
+    raise ValueError('Steering settings changed during startup')
+  if unit is None:
+    # This key guards a read-only review; it is never a persistent vehicle scope.
+    raise VehicleIdentityUnavailable(digest(('unidentified_route_review_v1', descriptor.cp_sha256, descriptor.controller_revision,
+                                            baseline_revision(descriptor, numeric), epoch, reset)))
   scope = RouteScope(
     descriptor.cp_sha256, descriptor.controller_revision, baseline_revision(descriptor, numeric), epoch, reset, descriptor.controller_mode, descriptor.domain
   ).validate()
-  if tuple((key, read_saved(params, key, MAX_DOCUMENT_BYTES)) for key in keys) != snapshots:
-    raise ValueError('Steering settings changed during startup')
   return scope, numeric, fixed_manual
 
 
@@ -319,6 +333,10 @@ def _current_controller(cp, params):
   mode = 'native' if cp.lateralTuning.which() == 'pid' else str(read_selection(params, cp).mode)
   factory = PidControllerFactory(cp, mode) if cp.lateralTuning.which() == 'pid' else SelectedControllerFactory(cp, mode, turn_assist=startup.turn_assist)
   controller, _ = factory.create()
+  from openpilot.starpilot.lateral.gain_runtime import create_gain_owner
+  from openpilot.starpilot.lateral.torque_supported import GM_VEHICLES
+  if str(cp.carFingerprint) not in GM_VEHICLES:
+    create_gain_owner(params, cp, controller)
   ci = interfaces[str(cp.carFingerprint)](cp)
   return ci, controller
 

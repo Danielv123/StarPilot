@@ -89,7 +89,7 @@ class TestFastRequest(unittest.TestCase):
         self.writes.clear()
         self.values.pop("LastUpdateTime", None)
         self.helper._control_request("download")
-        self.helper.sleep = Mock(side_effect=[None, StopLoop])
+        self.helper.sleep = Mock(side_effect=StopLoop)
         self.updated.system_time_valid = Mock(return_value=True)
         module.finalize_update = Mock(side_effect=RuntimeError("copy failed") if failure else None)
         self.updater.fetch_update.side_effect = actual.fetch_update
@@ -133,8 +133,10 @@ class TestFastRequest(unittest.TestCase):
   def test_long_failure_remains_readable_by_galaxy(self):
     self.updater.fast_update.side_effect = RuntimeError('download failed: ' + 'é' * 5000)
     self.run_cycle()
-    self.assertLessEqual(len(self.values['LastUpdateException'].encode('utf-8')), 4096)
-    self.assertTrue(self.values['LastUpdateException'].startswith('download failed: '))
+    message = self.values['LastUpdateException']
+    assert isinstance(message, str)
+    self.assertLessEqual(len(message.encode('utf-8')), 4096)
+    self.assertTrue(message.startswith('download failed: '))
     self.assertEqual(self.values['UpdaterState'], 'idle')
 
   def test_success_waits_for_manager_restart(self):

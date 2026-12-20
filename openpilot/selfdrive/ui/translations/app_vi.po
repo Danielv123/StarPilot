@@ -2236,9 +2236,9 @@ msgstr "Gán thao tác do {} thực hiện."
 msgid "Assists automatic resume from a cruise-controlled stop when fresh lead and stopping information allow it."
 msgstr "Hỗ trợ tự động tiếp tục từ trạng thái dừng do điều khiển hành trình khi thông tin mới về xe trước và trạng thái dừng cho phép."
 
-#: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Assists lead departure and standstill hold with factory ACC. Applies after the next startup."
-msgstr "Hỗ trợ khởi hành theo xe trước và giữ khi đứng yên với ACC nguyên bản. Áp dụng sau lần khởi động tiếp theo."
+#: openpilot/starpilot/ui/vehicle_feature_rows.py
+msgid "Helps factory ACC hold at a standstill. Factory ACC handles resuming. Applies after the next startup."
+msgstr "Hỗ trợ hệ thống ga tự động thích ứng nguyên bản giữ xe đứng yên. Hệ thống nguyên bản điều khiển việc khởi hành lại. Có hiệu lực sau lần khởi động tiếp theo."
 
 #: openpilot/starpilot/galaxy/web/js/logs.js
 #: openpilot/starpilot/galaxy/web/js/sentry.js
@@ -2673,12 +2673,12 @@ msgid "Button test shows input without running its action."
 msgstr "Kiểm tra nút hiển thị đầu vào mà không thực hiện thao tác."
 
 #: openpilot/starpilot/ui/appearance_owner.py
-msgid "C4 amber signal border"
-msgstr "Viền tín hiệu màu hổ phách C4"
-
-#: openpilot/starpilot/ui/appearance_owner.py
 msgid "C4 red blind-spot border"
 msgstr "Viền điểm mù màu đỏ C4"
+
+#: openpilot/starpilot/ui/appearance_owner.py
+msgid "C4 turn signal animation"
+msgstr "Hiệu ứng đèn xi nhan C4"
 
 #: openpilot/starpilot/galaxy/web/js/spotify.js
 #: openpilot/starpilot/galaxy/web/js/starport.js
@@ -3404,8 +3404,8 @@ msgid "Chooses the camera view shown on the driving screen."
 msgstr "Chọn góc nhìn camera hiển thị trên màn hình lái."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the first source checked for a fresh speed limit."
-msgstr "Chọn nguồn được kiểm tra đầu tiên để lấy giới hạn tốc độ mới."
+msgid "Chooses where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "Chọn nơi SLC lấy giới hạn tốc độ. SLC luôn dùng giới hạn mới nhất từ bất kỳ nguồn nào. Nếu hai giới hạn đến cùng lúc, nguồn này được ưu tiên."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the native Ford steering controller or the supported BluePilot angle controller."
@@ -3416,8 +3416,8 @@ msgid "Chooses the sounds used for driving alerts and chimes."
 msgstr "Chọn âm thanh dùng cho cảnh báo lái và âm báo."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the source used when the primary source has no fresh speed limit."
-msgstr "Chọn nguồn dùng khi nguồn chính không có giới hạn tốc độ mới."
+msgid "Chooses a second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "Chọn nguồn thứ hai để SLC lấy giới hạn tốc độ. Giới hạn mới từ nguồn này được dùng giống như nguồn chính. Chọn Tắt để ngừng dùng nguồn này."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the stock steering controller or the vehicle-specific StarPilot controller."
@@ -9174,8 +9174,8 @@ msgid "Plots & Analysis"
 msgstr "Đồ thị và phân tích"
 
 #: openpilot/starpilot/galaxy/web/js/models.js
-msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's RDFv4."
-msgstr "Mô hình Polaris không do comma tạo hoặc chứng thực. Đây là bản tinh chỉnh RDFv4 của comma do cộng đồng thực hiện."
+msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's driving models."
+msgstr "Mô hình Polaris không do comma tạo hoặc chứng thực. Đây là bản tinh chỉnh các mô hình lái xe của comma do cộng đồng thực hiện."
 
 #: openpilot/starpilot/galaxy/web/js/plots.js
 msgid "Poor"
@@ -14547,8 +14547,8 @@ msgid "Use this code on the device:"
 msgstr "Dùng mã này trên thiết bị:"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source when the primary source is unavailable"
-msgstr "Dùng nguồn này khi nguồn chính không khả dụng"
+msgid "A second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "Nguồn thứ hai để SLC lấy giới hạn tốc độ. Giới hạn mới từ nguồn này được dùng giống như nguồn chính. Chọn Tắt để ngừng dùng nguồn này."
 
 #: openpilot/starpilot/ui/torque_feature.py
 msgid "Use vehicle values for this model"
@@ -19596,8 +19596,8 @@ msgid "show speed limits"
 msgstr "hiện giới hạn tốc độ"
 
 #: openpilot/starpilot/ui/appearance_compact.py
-msgid "shown above the lead marker"
-msgstr "hiện trên dấu xe trước"
+msgid "shown below the lead line"
+msgstr "hiện dưới vạch xe trước"
 
 #: openpilot/starpilot/ui/onroad_customization.py
 msgid "side camera"
@@ -23116,8 +23116,8 @@ msgid "Upper boundary excluded; displayed ranges rounded to whole speeds. Unsafe
 msgstr "Không gồm ranh giới trên; dải hiển thị làm tròn tốc độ nguyên. Giảm không an toàn dùng giới hạn chưa điều chỉnh"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source first; try the secondary source when it is unavailable"
-msgstr "Dùng nguồn này trước; thử nguồn phụ khi không khả dụng"
+msgid "Where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "Nơi SLC lấy giới hạn tốc độ. SLC luôn dùng giới hạn mới nhất từ bất kỳ nguồn nào. Nếu hai giới hạn đến cùng lúc, nguồn này được ưu tiên."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Use vision-only adaptive cruise control instead of radar-assisted lead detection. Requires StarPilot longitudinal control. Applies next drive; radar faults and safety checks remain active."
@@ -23486,3 +23486,208 @@ msgstr "Cải thiện cách dừng xe tại đèn giao thông và cho phép tự
 msgid "Enhanced Stops"
 msgstr "Dừng xe nâng cao"
 
+msgid "Blind Spot Camera & Preview"
+msgstr "Camera điểm mù và xem trước"
+
+msgid "Blind Spot Camera & Preview saved settings"
+msgstr "Cài đặt đã lưu của camera điểm mù và xem trước"
+
+msgid "Setup & Settings"
+msgstr "Thiết lập và cài đặt"
+
+msgid "Show onroad · Big & Small UI"
+msgstr "Hiển thị khi lái xe · Giao diện lớn và nhỏ"
+
+msgid "Speed & longitudinal"
+msgstr "Tốc độ và điều khiển dọc"
+
+msgid "Spotify & Phone Audio"
+msgstr "Spotify và âm thanh điện thoại"
+
+msgid "Steering & Torque"
+msgstr "Đánh lái và mô-men xoắn"
+
+msgid "Steering & buttons"
+msgstr "Đánh lái và nút bấm"
+
+msgid "Storage & Account"
+msgstr "Bộ nhớ và tài khoản"
+
+msgid "End to End"
+msgstr "Đầu cuối toàn trình"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor Type"
+msgstr "Loại xe cho radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S pre-facelift"
+msgstr "Model S trước nâng cấp"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S facelift"
+msgstr "Model S nâng cấp"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model X"
+msgstr "Model X"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor EPAS Type"
+msgstr "Loại EPAS của xe cho radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor VIN"
+msgstr "VIN của xe cho radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read Radar VIN"
+msgstr "Đọc VIN của radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "READ"
+msgstr "ĐỌC"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Ignore Radar Hardware Fault"
+msgstr "Bỏ qua lỗi phần cứng radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Reading"
+msgstr "Đang đọc"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Saved: applies after restart"
+msgstr "Đã lưu: áp dụng sau khi khởi động lại"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Disengage first"
+msgstr "Hãy ngắt trước"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Shift to Park to read"
+msgstr "Chuyển sang số P để đọc"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No answer from the radar"
+msgstr "Radar không phản hồi"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read failed"
+msgstr "Đọc thất bại"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for the next car start"
+msgstr "Đang chờ lần khởi động xe tiếp theo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Requested"
+msgstr "Đã yêu cầu"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "17 letters and digits. Leave empty for a radar from this car."
+msgstr "17 chữ cái và chữ số. Để trống nếu radar là của xe này."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "That is not a VIN. Enter 17 letters and digits, or leave it empty."
+msgstr "Đây không phải là VIN. Nhập 17 chữ cái và chữ số, hoặc để trống."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Turn the car off to change the donor VIN."
+msgstr "Tắt xe để thay đổi VIN của xe cho."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read the VIN stored in the radar? Keep the car on and parked; engaging stops the read."
+msgstr "Đọc VIN lưu trong radar? Giữ xe bật và đỗ; kích hoạt sẽ dừng việc đọc."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read"
+msgstr "Đọc"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for gateway"
+msgstr "Đang chờ gateway"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Fault"
+msgstr "Lỗi"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Frozen"
+msgstr "Bị đứng"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "CAN error"
+msgstr "Lỗi CAN"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejected"
+msgstr "Bị từ chối"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "SGU fault"
+msgstr "Lỗi SGU"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks"
+msgstr "Không có mục tiêu"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Live Radar"
+msgstr "Radar trực tiếp"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read-only. openpilot keeps running."
+msgstr "Chỉ đọc. openpilot vẫn tiếp tục chạy."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Align"
+msgstr "Căn chỉnh"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "All tracks"
+msgstr "Tất cả mục tiêu"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Alignment area"
+msgstr "Vùng căn chỉnh"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No radar tracks"
+msgstr "Không có mục tiêu radar"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks in the alignment area"
+msgstr "Không có mục tiêu trong vùng căn chỉnh"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejects"
+msgstr "Từ chối"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Car config"
+msgstr "Cấu hình xe"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Lamps"
+msgstr "Đèn báo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Data"
+msgstr "Dữ liệu"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "HW fault"
+msgstr "Lỗi phần cứng"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Sensor dirty"
+msgstr "Cảm biến bẩn"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Tracks"
+msgstr "Mục tiêu"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Age"
+msgstr "Độ trễ"

@@ -11,7 +11,7 @@ BOLT = dict(RULE.match)
 CFG_ON = {"head_unit_experiments": True, "head_unit_experiment_rules": [RULE.id]}
 
 
-def pick(config, labels=BOLT, transport="wireless", q=None, key="bt:AA", car_type="builtin", profile="default"):
+def pick(config, labels=BOLT, transport="wired", q=None, key="bt:AA", car_type="builtin", profile="default"):
   return hf.select(config, labels, transport, q or QuirkState(Path("/nonexistent/q.json")),
                    key, car_type=car_type, profile=profile)
 
@@ -38,7 +38,7 @@ POLESTAR = {"car_make": "Polestar", "car_model": "PS2", "car_year": "2022", "hea
 
 def test_a_bracketed_head_unit_model_is_allowed():
   """Brackets are literal in an exact match, so they cannot widen a rule."""
-  rule = next(r for r in hf.RULES if r.match["head_unit_model"] == "Polestar [AAR]")
+  rule = replace(RULE, match=POLESTAR)
   assert hf.validate_rules((rule,)) == []
   assert hf.matches(rule, POLESTAR)
   assert not hf.matches(rule, {**POLESTAR, "head_unit_model": "Polestar [AAX]"})
@@ -113,17 +113,76 @@ def test_suggestion_conditions(tmp_path):
   q = QuirkState(tmp_path / "q.json")
   cfg = {}
   early = SessionOutcome(video_seen=True, streamed_s=20, ended_by_car=True)
-  assert hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default") is None
+  assert hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default") is None
   q.record("bt:AA", BOLT, early, now=1)
-  assert hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default") is None
+  assert hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default") is None
   q.record("bt:AA", BOLT, early, now=2)
-  s = hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default")
+  s = hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default")
   assert s and s["rule"] == RULE.id
-  assert hf.suggestion({"head_unit_experiments": True}, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default") is not None
-  assert hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="adapter", profile="default") is None
-  assert hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="aawireless") is None
-  assert hf.suggestion(CFG_ON, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default") is None
+  assert hf.suggestion({"head_unit_experiments": True}, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default") is not None
+  assert hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="adapter", profile="default") is None
+  assert hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="aawireless") is None
+  assert hf.suggestion(CFG_ON, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default") is None
   other = {**BOLT, "head_unit_software_version": "W46E"}
-  assert hf.suggestion(cfg, other, "wireless", q, "bt:AA", car_type="builtin", profile="default") is None
+  assert hf.suggestion(cfg, other, "wired", q, "bt:AA", car_type="builtin", profile="default") is None
   q.dismiss("bt:AA", RULE.id)
-  assert hf.suggestion(cfg, BOLT, "wireless", q, "bt:AA", car_type="builtin", profile="default") is None
+  assert hf.suggestion(cfg, BOLT, "wired", q, "bt:AA", car_type="builtin", profile="default") is None
+
+
+PAIRING = next(r for r in hf.RULES if r.id == "gm_mychevrolet_w28e_pairing")
+
+
+def test_validated_bolt_rule_runs_over_wireless_without_any_toggle():
+  sel = pick({}, transport="wireless")
+  assert sel and sel.rule is PAIRING and sel.level == 3
+  assert sel.actions == (hf.OPEN_SENSORS, hf.OPEN_BLUETOOTH, hf.REQUEST_BT_PAIRING)
+  assert pick({"head_unit_experiments": False}, transport="wireless").rule is PAIRING
+  assert pick({}, transport="wireless", key="").rule is PAIRING
+
+
+def test_validated_rule_keeps_running_after_early_hang_ups(tmp_path):
+  q = QuirkState(tmp_path / "q.json")
+  early = SessionOutcome(video_seen=True, streamed_s=20, ended_by_car=True)
+  for now in range(4):
+    sel = pick({}, transport="wireless", q=q)
+    q.record("bt:AA", BOLT, early, rule_id=sel.rule.id, ladder_len=len(sel.rule.ladder), trial_generation=sel.generation, now=now)
+  assert pick({}, transport="wireless", q=q).level == 3
+  assert q.trial("bt:AA", PAIRING.id) is None
+
+
+@pytest.mark.parametrize("kwargs", [{"car_type": "adapter"}, {"profile": "aawireless"}, {"labels": {**BOLT, "head_unit_software_version": "W46E"}}])
+def test_validated_rule_respects_the_gates(kwargs):
+  assert pick({}, transport="wireless", **kwargs) is None
+
+
+
+def test_manual_gm_pairing_scope_and_exact_rule_priority():
+  config = {"head_unit_experiments": True, "head_unit_experiment_rules": [hf.GM_PAIRING.id]}
+  labels = {"car_make": "GMC", "car_year": "2023"}
+  assert hf.GM_PAIRING.id in hf.experiment_ids()
+  assert any(entry["id"] == hf.GM_PAIRING.id for entry in hf.experimental_entries())
+  assert pick(config, labels, "wireless").actions == PAIRING.ladder
+  assert pick(config, BOLT, "wireless").rule is PAIRING
+  assert pick({}, labels, "wireless") is None
+  assert pick({**config, "head_unit_experiments": False}, labels, "wireless") is None
+  assert pick(config, labels, "wired") is None
+  assert pick(config, POLESTAR, "wireless") is None
+  assert pick(config, labels, "wireless", car_type="adapter").rule is hf.GM_PAIRING
+  assert pick(config, labels, "wireless", profile="unofficial").rule is hf.GM_PAIRING
+  assert pick(config, BOLT, "wireless", car_type="adapter").rule is hf.GM_PAIRING
+
+
+def test_manual_ford_pairing_runs_only_for_opted_in_wireless_fords():
+  config = {"head_unit_experiments": True, "head_unit_experiment_rules": [hf.FORD_PAIRING.id]}
+  f150 = {"car_make": "Ford", "car_model": "Ford F-150", "car_year": "2024", "head_unit_make": "Ford", "head_unit_model": "SYNC 4.0"}
+  assert hf.FORD_PAIRING.id in hf.experiment_ids()
+  assert any(entry["id"] == hf.FORD_PAIRING.id for entry in hf.experimental_entries())
+  selection = pick(config, f150, "wireless")
+  assert selection.rule is hf.FORD_PAIRING and selection.actions == (hf.OPEN_SENSORS, hf.OPEN_BLUETOOTH, hf.REQUEST_BT_PAIRING)
+  assert pick({}, f150, "wireless") is None
+  assert pick({**config, "head_unit_experiments": False}, f150, "wireless") is None
+  assert pick(config, f150, "wired") is None
+  assert pick(config, {"car_make": "GMC"}, "wireless") is None
+  assert pick(config, f150, "wireless", car_type="adapter").rule is hf.FORD_PAIRING
+  gm_only = {"head_unit_experiments": True, "head_unit_experiment_rules": [hf.GM_PAIRING.id]}
+  assert pick(gm_only, f150, "wireless") is None

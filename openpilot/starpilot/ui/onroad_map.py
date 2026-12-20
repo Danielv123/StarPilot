@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.raylib import draw_triangle_strip, rl
+from openpilot.starpilot.ui.render_target import load_render_target
 
 from openpilot.starpilot.gps.acquisition import GpsAcquisition, acquisition_progress
 from openpilot.starpilot.gps.source import GPS_MAX_AGE_NS, PHONE_MAX_AGE_NS
@@ -138,21 +139,31 @@ def line_strip(points: np.ndarray, offsets: np.ndarray, half_width: float, bound
   ``points`` (N, 2) and ``offsets`` (L + 1) describe L polylines of at least two
   points. Lines entirely outside ``bounds`` (x0, y0, x1, y1) are skipped.
   """
+  return _line_strips(points, offsets, (half_width,), bounds, max_miter)[0]
+
+
+def _line_strips(points: np.ndarray, offsets: np.ndarray, half_widths: tuple[float, ...],
+                 bounds: tuple[float, float, float, float], max_miter: float = 2.5) -> list[np.ndarray]:
+  # Road casings and fills (and both route layers) share clipping and vertex normals.
   if len(offsets) < 2 or len(points) < 2:
-    return np.empty((0, 2), np.float32)
+    return [np.empty((0, 2), np.float32) for _ in half_widths]
   starts, ends = offsets[:-1], offsets[1:]
   x0, y0, x1, y1 = bounds
   lo, hi = np.minimum.reduceat(points, starts, axis=0), np.maximum.reduceat(points, starts, axis=0)
   keep = (hi[:, 0] >= x0) & (lo[:, 0] <= x1) & (hi[:, 1] >= y0) & (lo[:, 1] <= y1) & (ends - starts >= 2)
   if not keep.any():
-    return np.empty((0, 2), np.float32)
+    return [np.empty((0, 2), np.float32) for _ in half_widths]
   lengths = (ends - starts)[keep]
   line_offsets = np.concatenate(([0], np.cumsum(lengths)[:-1]))
-  index = np.arange(int(lengths.sum())) - np.repeat(line_offsets, lengths) + np.repeat(starts[keep], lengths)
-  p = points[index].astype(np.float32)
+  if keep.all():
+    p = points[starts[0]:ends[-1]].astype(np.float32, copy=False)
+  else:
+    index = np.arange(int(lengths.sum())) - np.repeat(line_offsets, lengths) + np.repeat(starts[keep], lengths)
+    p = points[index].astype(np.float32, copy=False)
   first = np.zeros(len(p), bool)
-  first[np.concatenate(([0], np.cumsum(lengths)[:-1]))] = True
-  last = np.roll(first, -1)
+  first[line_offsets] = True
+  last = np.empty_like(first)
+  last[:-1] = first[1:]
   last[-1] = True
 
   seg = np.diff(p, axis=0)
@@ -170,20 +181,24 @@ def line_strip(points: np.ndarray, offsets: np.ndarray, half_width: float, bound
   miter_len[flat] = 1.0
   miter /= miter_len[:, None]
   scale = 1.0 / np.clip(np.einsum("ij,ij->i", miter, n_next), 1.0 / max_miter, 1.0)
-  offset = miter * (scale * half_width)[:, None]
 
-  # Right of travel, then left: front-facing for raylib in y-down screen space,
-  # so backface culling never drops a road.
-  strip = np.empty((len(p) * 2, 2), np.float32)
-  strip[0::2] = p - offset
-  strip[1::2] = p + offset
-  # Repeat the last vertex of each line and the first of the next: two zero-area
-  # triangles bridge the gap and keep every real triangle's winding.
-  repeat = np.ones(len(strip), np.int64)
-  line_starts = np.flatnonzero(first) * 2
-  repeat[line_starts[1:]] += 1
-  repeat[line_starts[1:] - 1] += 1
-  return np.repeat(strip, repeat, axis=0)
+  repeat = None
+  if len(line_offsets) > 1:
+    # Repeat endpoints to join lines with zero-area triangles.
+    repeat = np.ones(len(p) * 2, np.int64)
+    line_starts = line_offsets[1:] * 2
+    repeat[line_starts] += 1
+    repeat[line_starts - 1] += 1
+
+  strips = []
+  for half_width in half_widths:
+    offset = miter * (scale * half_width)[:, None]
+    # Right then left for front-facing triangles in y-down screen space.
+    strip = np.empty((len(p) * 2, 2), np.float32)
+    strip[0::2] = p - offset
+    strip[1::2] = p + offset
+    strips.append(strip if repeat is None else np.repeat(strip, repeat, axis=0))
+  return strips
 
 
 @dataclass
@@ -238,16 +253,15 @@ def build_canvas(request: CanvasRequest, tiles: dict[TileKey, RoadTile], latitud
       base += len(part_points)
     merged[road_class] = (points, np.concatenate(offsets))
   order = [c for c in ROAD_STYLES if c in merged]
+  fills = []
   for road_class in order:
     style = ROAD_STYLES[road_class]
-    strip = line_strip(*merged[road_class], (style.width + CASING_EXTRA) * width_scale / 2, bounds)
-    if len(strip):
-      geometry.layers.append((premultiplied(CASING), strip))
-  for road_class in order:
-    style = ROAD_STYLES[road_class]
-    strip = line_strip(*merged[road_class], style.width * width_scale / 2, bounds)
-    if len(strip):
-      geometry.layers.append((premultiplied(style.fill), strip))
+    widths = ((style.width + CASING_EXTRA) * width_scale / 2, style.width * width_scale / 2)
+    casing, fill = _line_strips(*merged[road_class], widths, bounds)
+    if len(casing):
+      geometry.layers.append((premultiplied(CASING), casing))
+      fills.append((premultiplied(style.fill), fill))
+  geometry.layers.extend(fills)
 
   geometry.guidance = route_guidance(request.route, request, latitude)
   return geometry
@@ -258,18 +272,21 @@ def route_guidance(route, request: CanvasRequest, latitude: float):
   if route is None or len(route) < 2:
     return []
   scale = meters_per_tile(latitude) * request.supersample / request.m_per_px
-  points = ((route - request.center) * scale + request.side / 2).astype(np.float32)
+  if len(route) < 1024:
+    points = ((route - request.center) * scale + request.side / 2).astype(np.float32)
+  else:
+    # Avoid broadcasting a two-column temporary over long routes.
+    center = np.asarray(request.center)
+    points = np.empty(route.shape, np.float32)
+    points[:, 0] = (route[:, 0] - center[0]) * scale + request.side / 2
+    points[:, 1] = (route[:, 1] - center[1]) * scale + request.side / 2
   width_scale = request.supersample * min(1.35, max(0.7, math.sqrt(REFERENCE_M_PER_PX / request.m_per_px)))
   bounds = (-8.0, -8.0, request.side + 8.0, request.side + 8.0)
   # Every frame draws these strips: keep only the stretches that can reach the canvas, widest line included.
   reach = 8.0 + 17.0 * width_scale / 2
   points, offsets = visible_runs(points, (-reach, -reach, request.side + reach, request.side + reach))
-  layers = []
-  for color, width in ((ROUTE_GLOW, 17.0), (ROUTE_CORE, 7.0)):
-    strip = line_strip(points, offsets, width * width_scale / 2, bounds)
-    if len(strip):
-      layers.append((premultiplied(color), strip))
-  return layers
+  glow, core = _line_strips(points, offsets, (17.0 * width_scale / 2, 7.0 * width_scale / 2), bounds)
+  return [(premultiplied(ROUTE_GLOW), glow), (premultiplied(ROUTE_CORE), core)] if len(glow) else []
 
 
 def visible_runs(points: np.ndarray, bounds: tuple[float, float, float, float]) -> tuple[np.ndarray, np.ndarray]:
@@ -283,8 +300,15 @@ def visible_runs(points: np.ndarray, bounds: tuple[float, float, float, float]) 
   keep = (hi[:, 0] >= x0) & (lo[:, 0] <= x1) & (hi[:, 1] >= y0) & (lo[:, 1] <= y1)
   if keep.all():
     return points, np.array([0, len(points)], np.int32)
-  edges = np.diff(np.concatenate(([0], keep.astype(np.int8), [0])))
-  runs = [points[start:end + 1] for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True)]
+  # False padding pairs each entry with its exit, including runs at either end.
+  padded = np.empty(len(keep) + 2, bool)
+  padded[0] = padded[-1] = False
+  padded[1:-1] = keep
+  edges = np.flatnonzero(padded[1:] != padded[:-1])
+  if len(edges) == 2:
+    run = points[edges[0]:edges[1] + 1]
+    return run, np.array([0, len(run)], np.int32)
+  runs = [points[start:end + 1] for start, end in edges.reshape(-1, 2)]
   if not runs:
     return points[:0], np.zeros(1, np.int32)
   return np.concatenate(runs), np.concatenate(([0], np.cumsum([len(run) for run in runs]))).astype(np.int32)
@@ -348,12 +372,15 @@ def split_route(route: np.ndarray | None, position: tuple[float, float]) -> tupl
   """(driven, ahead) world polylines, split at the point on the route nearest the car."""
   if route is None or len(route) < 2:
     return None, None
-  a, b = route[:-1], route[1:]
-  ab = b - a
-  t = np.clip(np.einsum("ij,ij->i", np.asarray(position) - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-12), 0, 1)
-  nearest = a + ab * t[:, None]
-  index = int(np.argmin(np.hypot(*(nearest - position).T)))
-  split = nearest[index]
+  # Project each segment in separate columns to avoid broadcasting the
+  # position over two full route matrices on every guidance refresh.
+  x, y = route[:-1].T
+  dx, dy = (route[1:] - route[:-1]).T
+  px, py = np.asarray(position)
+  t = np.clip(((px - x) * dx + (py - y) * dy) / np.maximum(dx * dx + dy * dy, 1e-12), 0, 1)
+  nx, ny = x + dx * t, y + dy * t
+  index = int(np.argmin(np.hypot(nx - px, ny - py)))
+  split = (nx[index], ny[index])
   return np.vstack((route[:index + 1], split)), np.vstack((split, route[index + 1:]))
 
 
@@ -500,6 +527,18 @@ void main() {
 
 # ---------------------------------------------------------------- overlay
 
+def downsample_guidance(route: np.ndarray, height: int, width: int) -> np.ndarray:
+  factor = GUIDANCE_SUPERSAMPLE
+  blocks = route.reshape(height, factor, width, factor, 4)
+  if factor != 2:
+    return blocks.mean(axis=(1, 3), dtype=np.float32)
+  # Summing pairs of RGBA8 pixels in uint16 is exact, including fully opaque white.
+  rows = np.add(blocks[:, 0], blocks[:, 1], dtype=np.uint16)
+  result = np.add(rows[:, :, 0], rows[:, :, 1], dtype=np.float32)
+  result *= .25
+  return result
+
+
 class MapOverlay:
   """Owns two canvases (front/back), a widget texture and the mask shader."""
 
@@ -520,6 +559,8 @@ class MapOverlay:
     self._guidance_key = None
     self._guidance_at: tuple[float, float] | None = None
     self._widget_size: tuple[int, int] | None = None
+    self._software = bool(getattr(getattr(rl, 'cpu', None), 'software', False))
+    self._software_mask = None
     self._shader: rl.Shader | None = None
     self._uniforms: dict[str, int] = {}
     self._uniform_values = (rl.Vector2(), np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32), np.zeros(1, dtype=np.float32))
@@ -539,6 +580,7 @@ class MapOverlay:
     self._world: tuple[float, float] | None = None
     self._latitude = 0.0
     self._bearing = 0.0
+    self.north_up = False
     self._heading_target = 0.0                    # smoothed GPS or route heading the map rotates toward
     self._turning = False
     self._has_heading = False
@@ -745,9 +787,10 @@ class MapOverlay:
         self._widget = self._guidance = None
         return False
       self._widget_size = (width, height)
+      self._software_mask = None
       for target in (self._widget, self._guidance):
         rl.set_texture_filter(target.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-    if self._shader is None:
+    if not self._software and self._shader is None:
       self._shader = rl.load_shader_from_memory(MASK_VERTEX, MASK_FRAGMENT)
       if not self._shader.id:
         raise RuntimeError("Map overlay shader unavailable")
@@ -770,7 +813,7 @@ class MapOverlay:
       rl.begin_blend_mode(rl.BlendMode.BLEND_ALPHA_PREMULTIPLY)
       for color, strip in geometry.layers:
         strip = np.ascontiguousarray(strip, np.float32)
-        rl.draw_triangle_strip(strip, len(strip), color)
+        draw_triangle_strip(strip, len(strip), color)
       rl.end_blend_mode()
       self._raster_drawn = self._draw_raster(geometry.request)
     finally:
@@ -800,9 +843,19 @@ class MapOverlay:
       rl.end_blend_mode()
     return len(textures)
 
+  @property
+  def _rotation(self) -> float:
+    return 0.0 if self.north_up else self._bearing
+
+  @property
+  def _anchor(self) -> float:
+    return 0.5 if self.north_up else CAR_ANCHOR
+
   def _puck(self, x: float, y: float) -> None:
     rl.draw_circle_v(rl.Vector2(x, y), 26, premultiplied((150, 110, 255, 70)))
-    points = [(0, -19), (-14, 15), (0, 7), (14, 15)]
+    turn = math.radians(self._bearing - self._rotation)
+    cos, sin = math.cos(turn), math.sin(turn)
+    points = [(px * cos - py * sin, px * sin + py * cos) for px, py in ((0, -19), (-14, 15), (0, 7), (14, 15))]
     outline = [rl.Vector2(x + px * 1.25, y + py * 1.25) for px, py in points]
     body = [rl.Vector2(x + px, y + py) for px, py in points]
     for shape, color in ((outline, premultiplied((96, 70, 210))), (body, premultiplied((255, 255, 255)))):
@@ -814,14 +867,16 @@ class MapOverlay:
     inset = max(22.0, min(width, height) * 0.09)
     cx, cy = width - inset, inset
     rl.draw_circle_v(rl.Vector2(cx, cy), 13, premultiplied((8, 12, 20, 170)))
-    angle = math.radians(-self._bearing)
+    angle = math.radians(-self._rotation)
     def point(r, a):
       return rl.Vector2(cx + r * math.sin(angle + a), cy - r * math.cos(angle + a))
     rl.draw_triangle(point(10, 0), point(5, -2.3), point(5, 2.3), premultiplied((255, 110, 96)))
     rl.draw_triangle(point(10, math.pi), point(5, math.pi + 2.3), point(5, math.pi - 2.3), premultiplied((210, 214, 224, 200)))
 
   def _compose_layer(self, width: int, height: int, guidance: bool) -> None:
-    rl.begin_texture_mode(self._guidance if guidance else self._widget)
+    target = self._guidance if guidance else self._widget
+    assert target is not None
+    rl.begin_texture_mode(target)
     try:
       rl.clear_background(rl.BLANK)
       rl.begin_blend_mode(rl.BlendMode.BLEND_ALPHA_PREMULTIPLY)
@@ -839,7 +894,7 @@ class MapOverlay:
         # The car's spot on the canvas, in canvas pixels.
         car_x = (self._world[0] - request.center[0]) * px_per_unit * request.supersample + side / 2
         car_y = (self._world[1] - request.center[1]) * px_per_unit * request.supersample + side / 2
-        anchor = rl.Vector2(width / 2, height * CAR_ANCHOR)
+        anchor = rl.Vector2(width / 2, height * self._anchor)
         if guidance:
           # Road geometry is cached across many frames. Guidance is trimmed at the
           # interpolated car, but only again once the car has moved a few screen
@@ -856,12 +911,12 @@ class MapOverlay:
           rl.rl_push_matrix()
           try:
             rl.rl_translatef(anchor.x, anchor.y, 0)
-            rl.rl_rotatef(-self._bearing, 0, 0, 1)
+            rl.rl_rotatef(-self._rotation, 0, 0, 1)
             rl.rl_scalef(zoom, zoom, 1)
             rl.rl_translatef(-car_x, -car_y, 0)
             for color, strip in self._route_layers:
               strip = np.ascontiguousarray(strip, np.float32)
-              rl.draw_triangle_strip(strip, len(strip), color)
+              draw_triangle_strip(strip, len(strip), color)
           finally:
             rl.rl_pop_matrix()
           if self.status == "live":
@@ -870,7 +925,7 @@ class MapOverlay:
         else:
           rl.draw_texture_pro(self._canvas.texture, rl.Rectangle(0, 0, side, -side),
                               rl.Rectangle(anchor.x, anchor.y, side * zoom, side * zoom),
-                              rl.Vector2(car_x * zoom, car_y * zoom), -self._bearing, rl.WHITE)
+                              rl.Vector2(car_x * zoom, car_y * zoom), -self._rotation, rl.WHITE)
       rl.rl_pop_matrix()
       rl.end_blend_mode()
     finally:
@@ -908,11 +963,61 @@ class MapOverlay:
         self._schedule(self._request(side))
     self._compose(width, height)
 
+  def _draw_software(self, rect, opacity):
+    assert self._widget_size is not None
+    width, height = self._widget_size
+    if self._software_mask is None:
+      y, x = np.ogrid[:height, :width]
+      radius = min(width, height) * .09
+      feather = max(10., min(width, height) * .07)
+      dx = abs(x + .5 - width / 2) - width / 2 + radius
+      dy = abs(y + .5 - height / 2) - height / 2 + radius
+      distance = np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) + np.minimum(np.maximum(dx, dy), 0) - radius
+      t = np.clip(-distance / feather, 0, 1)
+      edge = (t*t*(3-2*t)).astype(np.float32)[:, :, None]
+      t = np.clip((y + .5) / height / .22, 0, 1)
+      top = (.65 + .35*t*t*(3-2*t)).astype(np.float32)[:, :, None]
+      t = np.clip(abs(distance + feather) / 1.6, 0, 1)
+      rim = (.14 * (1 - t*t*(3-2*t))).astype(np.float32)[:, :, None]
+      self._software_mask = edge, top, rim
+    edge, top, rim = self._software_mask
+
+    def read(target):
+      image = load_render_target(target)
+      try:
+        assert image.width > 0 and image.height > 0
+        return np.frombuffer(image.to_bytes(image.width * image.height * 4), dtype=np.uint8).reshape(image.height, image.width, 4)[::-1]
+      finally:
+        rl.unload_image(image)
+
+    base, route = read(self._widget), read(self._guidance)
+    assert base.shape[:2] == (height, width)
+    route = downsample_guidance(route, height, width)
+    transmitted = 1 - route[:, :, 3:4] / 255
+    base_amount = max(0., min(1., opacity)) * top
+    background = base * base_amount
+    background *= transmitted
+    route += background
+    route *= edge
+    route += 255 * rim * base_amount * transmitted
+    np.clip(route, 0, 255, out=route)
+    pixels = np.rint(route, out=route).astype(np.uint8)
+    rl.cpu.target_raylib()
+    rl.cpu.blit(pixels, width, height, 4*width, False, rl.Rectangle(0, 0, width, height), rect, rl.Vector2(0, 0), 0., rl.WHITE, True)
+
   def draw(self, rect: rl.Rectangle, opacity: float) -> None:
     """Inside the frame: the composed widget, rounded, feathered and faded."""
-    if self._widget is None or self._shader is None:
+    if self._widget is None or (self._shader is None and not self._software):
       return
-    assert self._widget_size is not None
+    if self._software:
+      self._draw_software(rect, opacity)
+    else:
+      self._draw_gpu(rect, opacity)
+    self._draw_map_status(rect, opacity)
+
+  def _draw_gpu(self, rect, opacity):
+    shader, widget = self._shader, self._widget
+    assert self._widget_size is not None and shader is not None and widget is not None
     width, height = self._widget_size
     size, radius, feather, alpha = self._uniform_values
     size.x, size.y = width, height
@@ -920,17 +1025,20 @@ class MapOverlay:
     feather[0] = max(10.0, min(width, height) * 0.07)
     alpha[0] = max(0.0, min(1.0, opacity))
     rl.begin_blend_mode(rl.BlendMode.BLEND_ALPHA_PREMULTIPLY)
-    rl.begin_shader_mode(self._shader)
+    rl.begin_shader_mode(shader)
     try:
       # Typed pointers: pyray drops float arrays and by-value structs passed as uniform data.
       vec2, scalar = rl.ShaderUniformDataType.SHADER_UNIFORM_VEC2, rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT
       for name, value, kind in (("size", size, vec2), ("radius", radius, scalar), ("feather", feather, scalar), ("opacity", alpha, scalar)):
-        rl.set_shader_value(self._shader, self._uniforms[name], value, kind)
-      rl.set_shader_value_texture(self._shader, self._uniforms["guidance"], self._guidance.texture)
-      rl.draw_texture_pro(self._widget.texture, rl.Rectangle(0, 0, width, height), rect, rl.Vector2(0, 0), 0, rl.WHITE)
+        rl.set_shader_value(shader, self._uniforms[name], value, kind)
+      if self._guidance is not None:
+        rl.set_shader_value_texture(shader, self._uniforms["guidance"], self._guidance.texture)
+      rl.draw_texture_pro(widget.texture, rl.Rectangle(0, 0, width, height), rect, rl.Vector2(0, 0), 0, rl.WHITE)
     finally:
       rl.end_shader_mode()
       rl.end_blend_mode()
+
+  def _draw_map_status(self, rect, opacity):
     if self._raster_drawn:
       self._draw_attribution(rect)
     if self.status == "waiting":
@@ -947,26 +1055,29 @@ class MapOverlay:
       from openpilot.starpilot.ui.presentation import FontRole
       measured = self.fonts.measure(text, FontRole.MEDIUM, 26)
       self.fonts.draw(text, FontRole.MEDIUM, 26, rect.x + (rect.width - measured.width) / 2,
-                      rect.y + rect.height * CAR_ANCHOR + 40, rl.Color(225, 228, 238, round(200 * opacity)))
+                      rect.y + rect.height * self._anchor + 40, rl.Color(225, 228, 238, round(200 * opacity)))
 
   def _draw_road_name(self, rect: rl.Rectangle) -> None:
     """Draw the current road below the car, independent of map opacity."""
+    fonts = self.fonts
+    if fonts is None:
+      return
     from openpilot.starpilot.ui.presentation import FontRole
     size = max(18, round(min(rect.width, rect.height) * 0.075))
     limit = rect.width * 0.8 - size
     key = (self._name, size, round(limit))
     if self._name_layout is None or self._name_layout[0] != key:
       text = self._name
-      while len(text) > 3 and self.fonts.measure(text, FontRole.MEDIUM, size).width > limit:
+      while len(text) > 3 and fonts.measure(text, FontRole.MEDIUM, size).width > limit:
         text = text[:-4] + "..." if text.endswith("...") else text[:-1] + "..."
-      self._name_layout = key, text, self.fonts.measure(text, FontRole.MEDIUM, size).width
+      self._name_layout = key, text, fonts.measure(text, FontRole.MEDIUM, size).width
     _, text, text_width = self._name_layout
     pad = size * 0.55
-    pill = rl.Rectangle(rect.x + (rect.width - text_width) / 2 - pad, rect.y + rect.height * CAR_ANCHOR + 38,
+    pill = rl.Rectangle(rect.x + (rect.width - text_width) / 2 - pad, rect.y + rect.height * self._anchor + 38,
                         text_width + pad * 2, size * 1.55)
     rl.draw_rectangle_rounded(pill, 0.5, 8, rl.Color(15, 13, 23, 255))
     rl.draw_rectangle_rounded_lines_ex(pill, 0.5, 8, 1.5, rl.Color(150, 140, 200, 255))
-    self.fonts.draw(text, FontRole.MEDIUM, size, pill.x + pad, pill.y + size * 0.27, rl.Color(240, 242, 250, 255))
+    fonts.draw(text, FontRole.MEDIUM, size, pill.x + pad, pill.y + size * 0.27, rl.Color(240, 242, 250, 255))
 
   def _draw_attribution(self, rect: rl.Rectangle) -> None:
     """Google's name and data credit along the bottom edge, solid whatever the map's opacity."""

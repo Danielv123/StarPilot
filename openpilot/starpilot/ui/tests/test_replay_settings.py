@@ -7,6 +7,7 @@ import time
 from typing import Any, NoReturn, cast
 from unittest.mock import Mock
 
+from openpilot.common.test import require_value
 from openpilot.starpilot.ui.raylib import rl
 import pytest
 
@@ -481,13 +482,13 @@ def test_scrub_preview_stays_above_touch_area_and_inside_screen(monkeypatch, pro
   monkeypatch.setattr(module, 'draw_rounded_stroke', Mock())
   monkeypatch.setattr(rl, 'draw_line', Mock())
   monkeypatch.setattr(rl, 'draw_rectangle', paint)
-  page._scrub_preview(head_x, 90, 'Experimental', LEGEND['experimental'])
+  page._scrub_preview(head_x, 90, 'End to End', LEGEND['experimental'])
   bounds = fill.call_args.args[0]
   assert 0 <= bounds.x < bounds.x + bounds.width <= profile.size[0]
   assert bounds.y + bounds.height < page._transport()[0][1] - (48 if profile == Profile.LARGE else 8)
   color = paint.call_args.args[-1]
   assert [color.r, color.g, color.b] == LEGEND['experimental']['rgb']
-  assert page.fonts.draw.call_args.args[0] == '1:30 - Experimental'
+  assert page.fonts.draw.call_args.args[0] == '1:30 - End to End'
   if profile == Profile.COMPACT:
     assert (bounds.x, bounds.y, bounds.width, bounds.height) == (8, 8, 520, 42)
   page._scrub_preview(head_x, 90, 'Unavailable gap', None)
@@ -1006,6 +1007,8 @@ def test_detail_primary_fill_survives_return_from_collapsed_playback(route_detai
 def test_compact_button_taps_allow_small_drift_but_cancel_drag(route_detail, page_name, movement, activates):
   page, owner = route_detail
   page.profile, page.page = Profile.COMPACT, page_name
+  if page_name == "viewer":
+    owner.status["state"] = "playing"
   page.set_rect(rl.Rectangle(0, 0, *page.profile.size))
   bounds = page._detail_buttons()[-1][1] if page_name == 'detail' else page._transport()[1][1][1]
   x, y, width, height = bounds
@@ -1084,7 +1087,7 @@ def test_compact_underlying_buttons_are_disabled_during_overlays_and_back_gestur
   from openpilot.starpilot.ui import replay_settings as module
   monkeypatch.setattr(module.gui_app, 'texture', Mock(return_value=NS(width=96, height=48)))
   page = ReplayCompactPage(NS(fonts=Mock(profile=Profile.COMPACT), profile=Profile.COMPACT), NS(close=Mock()))
-  assert page.content.enabled and page.content.cards.enabled
+  assert page.content.enabled and require_value(page.content.cards).enabled
   page.set_enabled(False)
   assert not page.content.enabled and not page.content.cards.enabled
   page.set_enabled(True)
@@ -1129,3 +1132,18 @@ def test_loading_is_centered_and_warnings_and_unknown_timing_stay_out_of_viewer(
     monkeypatch.setattr(module.time, 'monotonic', lambda: 1.1)
     page._render_viewer()
     assert ring.call_args.args[3] != angle
+
+
+def test_idle_viewer_button_explains_without_sending_control(route_detail, monkeypatch):
+  from openpilot.starpilot.ui import disabled_feedback
+  page, owner = route_detail
+  page.profile, page.page = Profile.COMPACT, 'viewer'
+  page.set_rect(rl.Rectangle(0, 0, *page.profile.size))
+  x, y, width, height = page._transport()[1][1][1]
+  pos = NS(x=x + width / 2, y=y + height / 2)
+  notice = Mock()
+  monkeypatch.setattr(disabled_feedback, 'show', notice)
+  page._handle_mouse_press(pos)
+  page._handle_mouse_release(pos)
+  owner.control.assert_not_called()
+  notice.assert_called_once()

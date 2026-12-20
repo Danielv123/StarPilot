@@ -23,11 +23,8 @@ assert.deepEqual(await widgetArtMetadata(stripped,header),meta,'Sprite sheet sur
 await assert.rejects(widgetArtMetadata(stripped,null),/metadata/)
 assert.deepEqual(await widgetArtMetadata(image(),'image/png'),meta,'A malformed header falls back to the PNG chunk')
 await assert.rejects(widgetArtMetadata(stripped,Buffer.from(JSON.stringify({...meta,width:3})).toString('base64')))
-const withHeader={...meta,sprites:{speed_limit_actions:{x:0,y:0,width:2,height:1,offsetY:-32.5}}}
-assert.deepEqual(await widgetArtMetadata(image(withHeader)),withHeader,'Native action sprites include the heading above the buttons')
 for(const bad of [{...meta,width:3},{...meta,sprites:{conditional_mode:{x:1,y:0,width:2,height:1}}},
  {...meta,sprites:{conditional_mode:{x:0,y:0,width:NaN,height:1}}},
- {...meta,sprites:{speed_limit_actions:{x:0,y:0,width:2,height:1,offsetY:-34}}},
  {...meta,sprites:{conditional_mode:{x:0,y:0,width:2,height:1,offsetY:-32}}},
  {...meta,sprites:{conditional_mode:{x:0,y:0,width:2,height:1,offsetX:1}}}])await assert.rejects(widgetArtMetadata(image(bad)))
 await assert.rejects(widgetArtMetadata(new Blob(['not PNG'])))
@@ -46,11 +43,11 @@ for (const rect of [{offsetY:-20.01}, {offsetX:-2.01}, {x:1}, {width:3}]) {
   await assert.rejects(widgetArtMetadata(image({...meta,sprites:{cruise_limits:{x:0,y:0,width:2,height:1,...rect}}})))
 }
 const compactIds=['weather','max_speed','speed_limit','steering_wheel','conditional_mode','following_distance','model_confidence',
-  'driver_monitor','speed_limit_actions','rear_fog','driving_mode_descriptions','clock']
+  'driver_monitor','rear_fog','driving_mode_descriptions','clock']
 const complete={...meta,sprites:Object.fromEntries(compactIds.map(id=>[id,{x:0,y:0,width:2,height:1,visible:true}]))}
 assert.deepEqual(await widgetArtMetadata(image(complete)),complete)
 const atCapacity={...complete,sprites:{...complete.sprites,...Object.fromEntries(
-  Array.from({length:12},(_,i)=>[`extra_${String.fromCharCode(97+i)}`,{x:0,y:0,width:2,height:1,visible:true}]))}}
+  Array.from({length:13},(_,i)=>[`extra_${String.fromCharCode(97+i)}`,{x:0,y:0,width:2,height:1,visible:true}]))}}
 assert.deepEqual(await widgetArtMetadata(image(atCapacity)),atCapacity)
 await assert.rejects(widgetArtMetadata(image({...atCapacity,sprites:{...atCapacity.sprites,extra:{x:0,y:0,width:2,height:1}}})))
 const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
@@ -142,7 +139,7 @@ stalled.feed.update(document,'compact','engaged');stalled.tick();await stalled.a
 assert.equal(stalled.feed.currentUrl,'blob:2','Malformed replacement art cannot displace the last good sheet')
 stalled.feed.stop()
 
-// Art and backdrop share the device renderer: one request at a time, art first.
+// Art and backdrop share the device renderer: one request at a time, backdrop first.
 {
   const queue=new PreviewQueue(),requests=[],timers=new Map();let next=0
   const options=extra=>({...extra,queue,publish(){},fetcher:(address,options)=>new Promise(resolve=>requests.push({options,resolve})),
@@ -158,12 +155,38 @@ stalled.feed.stop()
   backdrop.update(document,'compact','aol');run()
   await flush();assert.equal(requests.length,1,'Cancelling a request does not release the renderer before it answers')
   requests[0].resolve({status:200,ok:true,headers:{get:()=>'image/png'},blob:async()=>image()});await flush()
-  assert.equal(requests.length,2);assert.equal(JSON.parse(requests[1].options.body).art,true,'Widget art goes before the backdrop')
-  requests[1].resolve({status:200,ok:true,headers:{get:()=>'image/png'},blob:async()=>image()});await flush()
-  assert.equal(requests.length,3);assert.equal(JSON.parse(requests[2].options.body).scene,'aol')
-  requests[2].resolve({status:429,ok:false,headers:{get:()=>null},json:async()=>null});await flush()
+  assert.equal(requests.length,2);assert.equal(JSON.parse(requests[1].options.body).scene,'aol','The backdrop goes before widget art')
+  requests[1].resolve({status:429,ok:false,headers:{get:()=>null},json:async()=>null});await flush()
   assert.equal([...timers.values()].at(-1).delay,600,'A busy renderer is retried promptly by the backdrop too')
+  assert.equal(requests.length,3);assert.equal(JSON.parse(requests[2].options.body).art,true)
   backdrop.stop();art.stop()
+}
+
+{
+  const page = fixture(), queue = new PreviewQueue()
+  let reads = 0, finishRead
+  const store = {load: () => { reads++; return new Promise(resolve => { finishRead = resolve }) }, save: async () => {}}
+  const art = new LayoutPreviewFeed({...page.options, store, queue})
+  const backdrop = new LayoutPreviewFeed({...page.options, art:false, backdrop:true, queue})
+  art.start(); backdrop.start()
+  art.update(document, 'large', 'general'); page.tick()
+  backdrop.update(document, 'large', 'general'); page.tick()
+  await flush()
+  assert.equal(JSON.parse(page.requests[0].options.body).art, 'backdrop', 'The backdrop does not wait while widget art checks storage')
+  finishRead(null); await page.answer(0)
+  assert.equal(JSON.parse(page.requests[1].options.body).art, true)
+  page.requests[1].resolve({status:200, ok:true, headers:new Headers({'Content-Type':'image/png','X-Widget-Digest':'first'}), blob:async()=>image()})
+  await flush()
+  const url = art.currentUrl
+  art.update(edited, 'large', 'general')
+  assert.equal([...page.timers.values()].at(-1).delay, 50)
+  page.tick(); await flush()
+  assert.equal(reads, 1, 'Edits use the mounted sheet without reading storage again')
+  assert.equal(page.requests[2].options.headers['X-Widget-Digest'], 'first')
+  page.requests[2].resolve(new Response(null, {status:204})); await flush()
+  assert.equal(art.currentUrl, url)
+  assert.equal(page.updates.at(-1).status, 'ready')
+  art.stop(); backdrop.stop()
 }
 
 // Exercise the real page watchers when changing preview modes and parked authority.
@@ -179,10 +202,44 @@ assert(artUrl)
 page.state.data.editable=false
 assert.equal(page.artFeed.active,false);assert.equal(page.state.art.url,null,'Parked authority changes clear artwork')
 page.artFeed.stop()
-assert.equal(OnroadLayoutPage.methods.runtimeWidget.call({profile:{runtimePreviewWidgets:['conditional_mode']}},'conditional_mode'),true)
-assert.equal(OnroadLayoutPage.methods.runtimeWidget.call({profile:{}},'conditional_mode'),false)
 assert.match(LayoutWidgetPreview.template,/data-preview-source="runtime"/)
-assert.match(LayoutWidgetPreview.template,/data-preview-source="placeholder"/)
+assert.match(LayoutWidgetPreview.template,/data-preview-source="sketch"/)
 assert.doesNotMatch(LayoutWidgetPreview.template,/scene === 'experimental' \? 'E' : 'C'/)
 assert.doesNotMatch(LayoutWidgetPreview.template,/M38 78 Q96 107 154 78/)
 console.log('Canonical widget art: metadata, races, retained refreshes, profile/mode switches, retries, auth and cleanup passed')
+
+{
+  const entries = new Map()
+  const store = {load: async key => entries.get(key), save: async (key, value) => { entries.set(key, value) }, remove: async key => { entries.delete(key) }}
+  for (const revisit of [false, true]) {
+    const page = fixture()
+    const feed = new LayoutPreviewFeed({...page.options, store})
+    feed.start()
+    feed.update(document, 'compact', 'general')
+    page.tick()
+    for (let i=0; i<20 && !page.requests.length; i++) await new Promise(resolve=>setTimeout(resolve, 5))
+    const request = page.requests[0]
+    assert.equal(request.options.headers['X-Widget-Digest'], revisit ? 'same-sheet' : undefined)
+    if (revisit) assert.deepEqual(page.updates.at(-1).sprites, meta, 'Saved sheet shows before the device answers')
+    else assert.equal(page.updates.some(update => update.sprites), false)
+    request.resolve(revisit ? new Response(null, {status:204}) :
+      new Response(image(), {headers:{'Content-Type':'image/png','X-Widget-Digest':'same-sheet'}}))
+    for (let i=0; i<20 && page.updates.at(-1).status !== 'ready'; i++) await new Promise(resolve=>setTimeout(resolve, 5))
+    assert.equal(page.updates.at(-1).status, 'ready')
+    assert.deepEqual(page.updates.at(-1).sprites, meta)
+    for (let i=0; i<20 && !entries.size; i++) await new Promise(resolve=>setTimeout(resolve, 5))
+    assert.equal([...entries.values()][0].digest, 'same-sheet')
+    feed.stop()
+  }
+}
+{
+  const page = fixture()
+  const feed = new LayoutPreviewFeed({...page.options, store: {load: async () => ({digest: 'bad', art: null, png: new ArrayBuffer(4)}),
+    save: async () => {}, remove: async () => { page.removed = true }}})
+  feed.start(); feed.update(document, 'compact', 'general'); page.tick()
+  for (let i=0; i<20 && !page.requests.length; i++) await new Promise(resolve=>setTimeout(resolve, 5))
+  assert.equal(page.requests[0].options.headers['X-Widget-Digest'], undefined, 'A corrupt saved sheet is dropped, not revalidated')
+  assert.equal(page.removed, true)
+  feed.stop()
+}
+console.log('Saved widget sheets: instant revisit, digest revalidation and corrupt-entry cleanup passed')

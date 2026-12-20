@@ -52,7 +52,7 @@ def decode_stop_signs(predictions, *, ratio, pad_width, pad_height, region_width
     boxes.append([x1 + origin_x, y1 + origin_y, x2 - x1, y2 - y1])
     scores.append(float(predictions[0, 4, index]))
     ids.append(int(index))
-  if not boxes:
+  if not boxes or cv2 is None:
     return ()
   keep = np.asarray(cv2.dnn.NMSBoxes(boxes, scores, threshold, .4)).reshape(-1)
   retained = keep[:4]
@@ -84,9 +84,10 @@ class CapturedSignDetectorOutputs(SignDetectorOutputs):
   def setInput(self, blob):
     self.speed = self.tiny_scores = None
     self.rgb256 = None
-    if blob.shape != (1, 3, 256, 256) or blob.dtype != np.float32 or (not np.isfinite(blob).all()) or (blob.min() < 0) or (blob.max() > 1):
+    # NumPy min/max propagate NaN. Both inclusive bounds must pass, rejecting infinities too.
+    if blob.shape != (1, 3, 256, 256) or blob.dtype != np.float32 or not (0 <= blob.min() and blob.max() <= 1):
       raise ValueError('Invalid owned current detector tensor')
-    self.rgb256 = np.ascontiguousarray(blob[0]).copy()
+    self.rgb256 = blob[0].copy(order="C")
     self.rgb256.flags.writeable = False
     return super().setInput(blob)
 

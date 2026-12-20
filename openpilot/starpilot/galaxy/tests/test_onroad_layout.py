@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from openpilot.common.params import Params
 from openpilot.starpilot.galaxy.access import GalaxyAccessOwner
@@ -43,6 +44,43 @@ class TestOnroadLayoutOwner(unittest.TestCase):
     self.assertEqual(self.params.get(PARAM_KEY), compact['document'])
     self.assertNotEqual(initial['revision'], result['revision'])
 
+  def test_rotation_is_local_and_never_changes_layout_bytes(self):
+    initial = self.owner.snapshot()
+    document = initial['document']
+    wheel = document['layouts']['large']['steering_wheel']
+    wheel['rotate'] = True
+    enabled = self.owner.save({'revision': initial['revision'], 'document': document}, session_valid=lambda: True)
+    self.assertIsNone(self.params.get(PARAM_KEY))
+    self.assertTrue(enabled['document']['layouts']['large']['steering_wheel']['rotate'])
+    self.assertNotEqual(initial['revision'], enabled['revision'])
+    with self.assertRaises(LayoutChanged):
+      self.owner.save({'revision': initial['revision'], 'document': document}, session_valid=lambda: True)
+
+    document['roadColors']['large']['pathMode'] = 'rainbow'
+    wheel.update(x=1300, y=100)
+    updated = self.owner.save({'revision': enabled['revision'], 'document': document}, session_valid=lambda: True)
+    raw = Path(self.params.get_param_path(PARAM_KEY)).read_bytes()
+    self.assertNotIn('rotate', json.loads(raw)['layouts']['large']['steering_wheel'])
+    self.assertEqual(json.loads(raw)['roadColors']['large']['pathMode'], 'rainbow')
+    wheel['rotate'] = False
+    disabled = self.owner.save({'revision': updated['revision'], 'document': document}, session_valid=lambda: True)
+    self.assertFalse(disabled['document']['layouts']['large']['steering_wheel'].get('rotate', False))
+    self.assertEqual(Path(self.params.get_param_path(PARAM_KEY)).read_bytes(), raw)
+
+  def test_rotation_save_failure_is_visible_without_claiming_it_applied(self):
+    initial = self.owner.snapshot()
+    initial['document']['layouts']['large']['steering_wheel']['rotate'] = True
+    payload = {key: initial[key] for key in ('revision', 'document')}
+    self.parked = False
+    with self.assertRaises(LayoutChanged):
+      self.owner.save(payload, session_valid=lambda: True)
+    self.parked = True
+    with patch('openpilot.starpilot.galaxy.onroad_layout.write_rotation', return_value=False):
+      failed = self.owner.save(payload, session_valid=lambda: True)
+    self.assertEqual(failed['failed'], ['Rotate with steering'])
+    self.assertFalse(failed['document']['layouts']['large']['steering_wheel'].get('rotate', False))
+    self.assertIsNone(self.params.get(PARAM_KEY))
+
   def test_disable_map_turns_only_the_big_screen_map_off_and_only_when_it_was_on(self):
     self.assertFalse(self.owner.disable_map(lambda: True), 'nothing saved yet')
     payload = self.changed()
@@ -62,6 +100,7 @@ class TestOnroadLayoutOwner(unittest.TestCase):
   def test_v1_read_is_non_mutating_and_widget_colors_save_with_source_revision(self):
     old = default_document()
     old['version'] = 1
+    old['layouts']['large']['cruise_limits'].update(x=88, y=75)
     del old['layouts']['large']['cem_gauge']  # Version 1 predates the CEM gauge.
     del old['widgetColors']
     del old['roadColors']
@@ -76,7 +115,8 @@ class TestOnroadLayoutOwner(unittest.TestCase):
     self.assertTrue(snapshot['valid'])
     self.assertEqual(path.read_bytes(), raw)
     expected_layouts = copy.deepcopy(old['layouts'])
-    expected_layouts['large']['cem_gauge'] = default_document()['layouts']['large']['cem_gauge']
+    for key in ('cem_gauge', 'cruise_limits'):
+      expected_layouts['large'][key] = default_document()['layouts']['large'][key]
     for profile, placements in expected_layouts.items():
       placements['steering_wheel']['size'] = default_document()['layouts'][profile]['steering_wheel']['size']
     self.assertEqual(snapshot['document']['layouts'], expected_layouts)
@@ -210,7 +250,7 @@ class TestOnroadLayoutDisplay(unittest.TestCase):
     from unittest import mock
     with mock.patch('openpilot.starpilot.galaxy.onroad_layout.AppearanceOwner.apply', return_value=False):
       saved = self.save(snapshot, SignalMetrics='On')
-    self.assertEqual(saved['failed'], ['C4 amber signal border'])
+    self.assertEqual(saved['failed'], ['C4 turn signal animation'])
     self.assertEqual(Path(self.params.get_param_path('BlindSpotMetrics')).read_bytes(), b'bad')
     self.assertIsNotNone(self.params.get(PARAM_KEY), 'the layout itself still saved')
 
@@ -269,6 +309,24 @@ class TestOnroadLayoutHttp(unittest.TestCase):
     self.parked = False
     self.assertEqual(self.request('/api/ui/layout', {'revision': saved['revision'], 'document': saved['document']}, cookie)[0], 409)
     self.assertEqual(self.params.get(PARAM_KEY), default_document())
+
+  def test_border_width_persists_without_moving_widgets(self):
+    cookie = self.login()
+    _, snapshot, _ = self.request('/api/ui/layout', cookie=cookie)
+    request = {key: snapshot[key] for key in ('revision', 'document')}
+    initial = copy.deepcopy(request["document"])
+    request["document"]["borderWidth"] = 0
+    self.assertEqual(self.request('/api/ui/layout', request, cookie)[0], 400)
+    request["document"]["borderWidth"] = 60
+    code, saved, _ = self.request('/api/ui/layout', request, cookie)
+    self.assertEqual(saved["document"]["borderWidth"], 60)
+    self.assertEqual(saved["document"]["layouts"], initial["layouts"])
+    _, reread, _ = self.request('/api/ui/layout', cookie=cookie)
+    self.assertEqual(reread["document"]["borderWidth"], 60)
+    reset = {'revision': reread['revision'], 'document': {**reread['document'], 'borderWidth': 100}}
+    reset_code, reset_saved, _ = self.request('/api/ui/layout', reset, cookie)
+    self.assertEqual(reset_code, 200)
+    self.assertEqual(reset_saved['document'], {**initial, 'borderWidth': 100})
 
   def test_mutation_requires_origin_session_and_unique_fields(self):
     cookie = self.login()

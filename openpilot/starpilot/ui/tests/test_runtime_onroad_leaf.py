@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 from openpilot.starpilot.ui.settings_state import Destination
 from openpilot.starpilot.ui.shell import ShellMode
+from openpilot.starpilot.ui.tests.test_software_update import native_fixture
 from openpilot.starpilot.ui.tests.test_runtime_snapshot import NOW, RuntimeSnapshotAdapter, ui_fake
 from openpilot.tools.replay.display_clock import ClockSample
 
@@ -38,6 +39,7 @@ class TestOnroadLeafScope(unittest.TestCase):
       self.assertEqual(actual.settings, expected.settings)
       self.assertEqual(actual.device.offroad, expected.device.offroad)
       self.assertEqual(actual.selected, expected.selected)
+    assert view.galaxy_access is not None
     view.galaxy_access.status.assert_not_called()
 
   def test_narrow_cache_cannot_replace_default_full_snapshot(self):
@@ -56,8 +58,8 @@ class TestOnroadLeafScope(unittest.TestCase):
     self.assertEqual(narrow.onroad.observed_ns, NOW)
     self.assertIsNot(live.onroad, narrow.onroad)
     self.assertFalse(narrow.device.available_actions)
-    self.assertIsNotNone(adapter._onroad_ancillary)
-    self.assertIsNotNone(adapter._onroad_view_ancillary)
+    assert adapter._onroad_ancillary is not None
+    assert adapter._onroad_view_ancillary is not None
 
   def test_settings_and_home_rebuild_immediately_after_onroad(self):
     ui = ui_fake()
@@ -66,12 +68,12 @@ class TestOnroadLeafScope(unittest.TestCase):
     ui.params.values.update(DongleId="new-device", UpdaterState="downloading", GitCommit="new-commit")
     settings = adapter.build(ShellMode.SETTINGS, Destination.DEVICE, now_ns=NOW + 1, onroad_view_only=True)
     self.assertEqual(settings.device.dongle_id, "new-device")
-    self.assertEqual(settings.software.download_status, "downloading")
+    self.assertEqual(settings.software.download_status, "Updater status unavailable")
     self.assertIsNone(adapter._onroad_view_ancillary)
     home = adapter.build(ShellMode.HOME, now_ns=NOW + 2, onroad_view_only=True)
     self.assertEqual(home.home.commit, "new-commit")
     adapter.build(ShellMode.ONROAD, now_ns=NOW + 3, onroad_view_only=True)
-    self.assertIsNotNone(adapter._onroad_view_ancillary)
+    assert adapter._onroad_view_ancillary is not None
 
   def test_onroad_key_change_recomputes_fresh_parked_evidence(self):
     ui = ui_fake()
@@ -108,8 +110,9 @@ class TestOnroadLeafScope(unittest.TestCase):
     adapter = RuntimeSnapshotAdapter(ui)
     adapter.build(ShellMode.ONROAD, now_ns=NOW)
     adapter.build(ShellMode.ONROAD, now_ns=NOW + 1, onroad_view_only=True)
-    ui.params.values["UpdaterState"] = "downloading"
+    adapter.software_update = native_fixture(lambda: True)
+    adapter.software_update.operations['progress'] = {'detail': 'Downloading AGNOS', 'percent': 42}
     full = adapter.build(ShellMode.SETTINGS, Destination.SOFTWARE, now_ns=NOW + 2)
-    self.assertEqual(full.software.download_status, "downloading")
+    self.assertEqual(full.software.download_status, "Downloading AGNOS (42%)")
     self.assertIsNone(adapter._onroad_view_ancillary)
     self.assertIsNone(adapter._onroad_ancillary)

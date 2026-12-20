@@ -100,7 +100,7 @@ def _positive_int(value):
 
 
 def _hex(value):
-  return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+  return type(value) is str and len(value) == 64 and not value.strip('0123456789abcdef')
 
 
 def validate_pose(row, now_ns):
@@ -375,7 +375,8 @@ def export_packet(adapter, collector, windows, now_ns):
       'controller_revision': adapter.controller_revision, 'model_revision': engine.model_revision,
       'raw_mode': engine.raw_mode, 'mode': str(engine.factory.mode),
       'turn_assist': engine.factory.turn_assist, 'manual_baseline': engine.factory.manual_baseline,
-      'manual_source_epoch': engine.factory.manual_source_epoch, 'checkpoints': checkpoints},
+      'manual_source_epoch': engine.factory.manual_source_epoch, 'checkpoints': checkpoints,
+       **({'manual_kp': engine.factory.manual_kp} if engine.factory.manual_kp is not None else {})},
     'counts': {'source_poses': len(rows), 'frames': len(frames), 'emissions': len(tape['events']),
       'carriers': len(tape['carriers']), 'windows': len(windows), 'span_ns': windows[-1][1] - windows[0][0]},
     'retained_raw_counts': {'legacy': retained_legacy, 'pending': retained_pending, 'original': len(capture.rows)},

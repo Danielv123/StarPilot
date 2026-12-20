@@ -40,6 +40,7 @@ class LargeFilePolicyTest(unittest.TestCase):
       'openpilot/selfdrive/ui/translations/app_ja.po',
       'openpilot/selfdrive/ui/translations/app_ko.po',
       'openpilot/selfdrive/ui/translations/app_vi.po',
+      'openpilot/selfdrive/ui/translations/app_zh-CHS.po',
       'openpilot/starpilot/ui/translation_messages.json',
     ):
       self.assertEqual(self.check(name, 1000000), 0)
@@ -48,6 +49,13 @@ class LargeFilePolicyTest(unittest.TestCase):
     for name in ('openpilot/selfdrive/ui/translations/arbitrary.po',
                  'openpilot/starpilot/ui/arbitrary.json'):
       self.assertEqual(self.check(name, 200000), 1)
+
+  def test_single_galaxy_stylesheet_keeps_exact_path_and_hard_guards(self):
+    name = 'openpilot/starpilot/galaxy/web/css/galaxy.css'
+    self.assertEqual(self.check(name, 350000), 0)
+    self.assertEqual(self.check(name, 100 * 1024 * 1024 + 1), 1)
+    self.assertEqual(self.check(name, 350000, pointer=True), 1)
+    self.assertEqual(self.check('openpilot/starpilot/galaxy/web/css/arbitrary.css', 350000), 1)
 
   def test_binary_classification_does_not_bypass_hard_guards(self):
     self.assertEqual(self.check('native.so', 500000, binary=True), 0)

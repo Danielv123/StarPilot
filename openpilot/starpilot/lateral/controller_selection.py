@@ -25,7 +25,7 @@ KNOWN_POLICIES.update(dict.fromkeys((
 ), 'gm'))
 
 KNOWN_POLICIES.update(dict.fromkeys((
-  'CHEVROLET_VOLT', 'CHEVROLET_VOLT_ASCM', 'CHEVROLET_VOLT_CAMERA', 'CHEVROLET_VOLT_CC', 'CHEVROLET_VOLT_2019',
+  'CHEVROLET_VOLT', 'CHEVROLET_VOLT_FLASHED', 'CHEVROLET_VOLT_ASCM', 'CHEVROLET_VOLT_CAMERA', 'CHEVROLET_VOLT_CC', 'CHEVROLET_VOLT_2019',
 ), 'gm'))
 
 KNOWN_POLICIES.update(dict.fromkeys((
@@ -100,7 +100,40 @@ class ControllerSelection:
   mode: ControllerMode
   policy: str | None
   source: str
+  force_torque: bool = False
   learned: bool = False
+
+
+def torque_choice_cp(cp):
+  """Preview only calibrated torque-actuated cars; never change the caller's CP."""
+  if generic_torque_supported(cp):
+    return cp
+  try:
+    platform = PLATFORMS.get(str(cp.carFingerprint))
+    unsafe = (structs.CarParams.SafetyModel.noOutput, structs.CarParams.SafetyModel.silent,
+              structs.CarParams.SafetyModel.allOutput)
+    if (platform is None or platform.__class__.__module__.split('.')[-2] != str(cp.brand) or
+        cp.notCar or cp.passive or cp.dashcamOnly or
+        cp.steerControlType != structs.CarParams.SteerControlType.torque or cp.lateralTuning.which() != 'pid' or
+        not cp.safetyConfigs or any(config.safetyModel in unsafe for config in cp.safetyConfigs)):
+      return None
+    from opendbc.car.interfaces import CarInterfaceBase
+    prepared = cp.as_builder() if hasattr(cp, 'as_builder') else cp.as_reader().as_builder()
+    CarInterfaceBase.configure_torque_tune(prepared.carFingerprint, prepared.lateralTuning)
+    return prepared if generic_torque_supported(prepared) else None
+  except (AttributeError, TypeError, ValueError, OverflowError, KeyError, NotImplementedError, OSError):
+    return None
+
+
+def prepare_controller(cp, raw):
+  """Apply the selected type before the interface and published CP exist."""
+  selected = selection_from_bytes(cp, raw)
+  if selected.source != 'invalid' and selected.force_torque and cp.lateralTuning.which() == 'pid':
+    prepared = torque_choice_cp(cp)
+    if prepared is not None:
+      cp.lateralTuning.init('torque')
+      cp.lateralTuning.torque = prepared.lateralTuning.torque.to_dict()
+  return cp
 
 
 def policy_for(CP) -> str | None:
@@ -179,9 +212,31 @@ def model_turn_assist_supported(CP) -> bool:
   return turn_assist_supported(CP) and policy_for(CP) == 'ioniq6'
 
 
+def _golf_torque_default(cp) -> bool:
+  return (cp.brand == 'volkswagen' and cp.carFingerprint == 'VOLKSWAGEN_GOLF_MK7' and
+          cp.networkLocation == structs.CarParams.NetworkLocation.gateway and
+          cp.transmissionType in (structs.CarParams.TransmissionType.manual, structs.CarParams.TransmissionType.automatic) and
+          len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.volkswagen)
+
+
+def _stock_torque_default(cp) -> bool:
+  if cp.brand != 'subaru':
+    return _golf_torque_default(cp)
+  from opendbc.car.subaru.sng import STOP_AND_GO
+  from opendbc.car.subaru.values import EARLY_GLOBAL_TORQUE_CARS, SubaruSafetyFlags
+
+  return (cp.carFingerprint in EARLY_GLOBAL_TORQUE_CARS and cp.pcmCruise and
+          not cp.openpilotLongitudinalControl and not cp.alphaLongitudinalAvailable and
+          len(cp.safetyConfigs) == 1 and cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.subaru and
+          (cp.safetyConfigs[0].safetyParam & ~STOP_AND_GO) == SubaruSafetyFlags.EARLY_GLOBAL_TORQUE)
+
+
 def default_selection(CP) -> ControllerSelection:
+  if _stock_torque_default(CP) and torque_choice_cp(CP) is not None:
+    return ControllerSelection(ControllerMode.STANDARD, 'generic', 'default', force_torque=True)
   policy = policy_for(CP)
-  mode = ControllerMode.STARPILOT if policy and policy != 'generic' else ControllerMode.STANDARD
+  use_starpilot = policy is not None and CP.brand != 'ford'
+  mode = ControllerMode.STARPILOT if use_starpilot else ControllerMode.STANDARD
   return ControllerSelection(mode, policy, 'default')
 
 
@@ -206,8 +261,8 @@ def parse_document(raw: bytes) -> dict:
   if not isinstance(vehicles, dict) or len(vehicles) > len(KNOWN_POLICIES):
     raise ValueError('Invalid controller selection vehicles')
   for fingerprint, choice in vehicles.items():
-    if (fingerprint not in KNOWN_POLICIES or not isinstance(choice, dict) or
-        set(choice) not in ({'brand', 'mode'}, {'brand', 'mode', 'policy'}) or
+    if (fingerprint not in KNOWN_POLICIES or not isinstance(choice, dict) or not {'brand', 'mode'} <= set(choice) <= {'brand', 'mode', 'forceTorque', 'policy'} or
+        ('forceTorque' in choice and type(choice['forceTorque']) is not bool) or
         choice['brand'] != KNOWN_POLICIES[fingerprint] or type(choice['mode']) is not str or
         choice['mode'] not in (ControllerMode.STANDARD, ControllerMode.STARPILOT)):
       raise ValueError('Invalid controller selection choice')
@@ -217,16 +272,21 @@ def parse_document(raw: bytes) -> dict:
   return document
 
 
-def replace_mode(raw: bytes | None, CP, mode: ControllerMode, *, learned: bool = False) -> bytes:
+def replace_mode(raw: bytes | None, CP, mode: ControllerMode, *, force_torque: bool = False, learned: bool = False) -> bytes:
   """Change only one exact platform's saved choice, preserving other entries."""
-  if policy_for(CP) is None:
-    raise ValueError('No exact torque policy for CarParams')
+  choice_cp = torque_choice_cp(CP)
+  if type(force_torque) is not bool or choice_cp is None or policy_for(choice_cp) is None:
+    raise ValueError('No calibrated torque controller for CarParams')
   mode = ControllerMode(mode)
+  if CP.lateralTuning.which() == 'pid' and mode == ControllerMode.STARPILOT and not force_torque:
+    raise ValueError('PID cars require an explicit torque controller choice')
   if learned and (mode != ControllerMode.STARPILOT or str(CP.carFingerprint) not in LEARNED_VEHICLES):
     raise ValueError('No learned torque policy for CarParams')
   document = {'version': DOCUMENT_VERSION, 'vehicles': {}} if raw is None else parse_document(raw)
   vehicles = dict(document['vehicles'])
   vehicles[str(CP.carFingerprint)] = {'brand': str(CP.brand), 'mode': mode.value}
+  if force_torque or (_stock_torque_default(CP) and mode == ControllerMode.STANDARD):
+    vehicles[str(CP.carFingerprint)]['forceTorque'] = force_torque
   if learned:
     vehicles[str(CP.carFingerprint)]['policy'] = LEARNED_POLICY
   encoded = json.dumps({'version': DOCUMENT_VERSION, 'vehicles': vehicles},
@@ -238,13 +298,22 @@ def replace_mode(raw: bytes | None, CP, mode: ControllerMode, *, learned: bool =
 
 def selection_from_bytes(CP, raw: bytes | None) -> ControllerSelection:
   default = default_selection(CP)
-  if raw is None or default.policy is None:
+  if raw is None:
     return default
   try:
     choice = parse_document(raw)['vehicles'].get(str(CP.carFingerprint))
     if choice is None or choice['brand'] != str(CP.brand):
       return default
-    return ControllerSelection(ControllerMode(choice['mode']), default.policy, 'saved',
+    # Previous Stock Controller entries omitted forceTorque. Apply the new
+    # default to those entries and honor explicit PID choices saved afterward.
+    if default.force_torque and choice['mode'] == ControllerMode.STANDARD and 'forceTorque' not in choice:
+      return default
+    force_torque = choice.get('forceTorque', False)
+    choice_cp = torque_choice_cp(CP) if force_torque else CP
+    policy = policy_for(choice_cp) if choice_cp is not None else None
+    if policy is None and not (not force_torque and choice['mode'] == ControllerMode.STANDARD and torque_choice_cp(CP) is not None):
+      return ControllerSelection(default.mode, default.policy, 'invalid')
+    return ControllerSelection(ControllerMode(choice['mode']), policy, 'saved', force_torque,
                                learned=choice.get('policy') == LEARNED_POLICY)
   except (UnicodeError, ValueError, TypeError, OverflowError):
     return ControllerSelection(default.mode, default.policy, 'invalid')
@@ -252,7 +321,7 @@ def selection_from_bytes(CP, raw: bytes | None) -> ControllerSelection:
 
 def read_selection(params, CP) -> ControllerSelection:
   """Read once at controls startup; a later settings write cannot change this controller."""
-  if policy_for(CP) is None:
+  if torque_choice_cp(CP) is None:
     return default_selection(CP)
   try:
     with Path(params.get_param_path(DOCUMENT_KEY)).open('rb') as source:

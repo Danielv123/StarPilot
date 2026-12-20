@@ -13,8 +13,8 @@ test("global search reads every current settings section and nested page, then r
     if (["ui_layout", "favorites"].includes(page)) continue
     pages.set(page, response(page, [{ label: `Saved ${page} setting`, value: "Off", available: true }]))
   }
-  pages.set("conditional", response("conditional", [{ label: "CEM options", page: "conditional/cem" }], "Conditional modes"))
-  pages.set("conditional/cem", response("conditional/cem", [{ label: "Remember manual choice", reason: "Saved choice", unit: "drives" }], "CEM"))
+  pages.set("profiles", response("profiles", [{ label: "Custom settings", page: "profiles/custom" }], "Profiles"))
+  pages.set("profiles/custom", response("profiles/custom", [{ label: "Remember manual choice", reason: "Saved choice", unit: "drives" }], "Custom"))
   const requested = []
   let state
   const index = new SettingsSearchIndex({
@@ -32,15 +32,50 @@ test("global search reads every current settings section and nested page, then r
   assert.equal(state.status, "ready")
   assert.deepEqual(new Set(requested), new Set(pages.keys()))
   assert.deepEqual(searchSettings(state.entries, "manual choice").map(({ page, label, section }) => ({ page, label, section })),
-    [{ page: "conditional/cem", label: "Remember manual choice", section: "Longitudinal (Speed & Following)" }])
-  assert.equal(searchSettings(state.entries, "saved drives")[0].page, "conditional/cem")
+    [{ page: "profiles/custom", label: "Remember manual choice", section: "Longitudinal (Speed & Following)" }])
+  assert.equal(searchSettings(state.entries, "saved drives")[0].page, "profiles/custom")
   assert.equal(searchSettings(state.entries, "torque")[0].page, "torque")
   const opened = []
   ToggleSearch.methods.choose.call({ state: { query: "manual", open: true }, openPage: (hit) => opened.push(hit.page) },
     searchSettings(state.entries, "manual")[0])
-  assert.deepEqual(opened, ["conditional/cem"])
+  assert.deepEqual(opened, ["profiles/custom"])
   index.stop()
   assert.deepEqual(state.entries, [])
+})
+
+test("search clears on access loss and removes viewport listeners on unmount", (t) => {
+  const listeners = new EventTarget()
+  t.mock.method(listeners, "addEventListener")
+  t.mock.method(listeners, "removeEventListener")
+  for (const [property, value] of Object.entries({
+    window: listeners,
+    document: listeners,
+    addEventListener: listeners.addEventListener.bind(listeners),
+    removeEventListener: listeners.removeEventListener.bind(listeners),
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, property)
+    Object.defineProperty(globalThis, property, { configurable: true, value })
+    t.after(() => original ? Object.defineProperty(globalThis, property, original) : delete globalThis[property])
+  }
+  const index = { stop: t.mock.fn(), load: t.mock.fn() }
+  const search = { state: { open: true }, measure: t.mock.fn(), close: t.mock.fn(), onOutsidePointer() {}, index }
+  ToggleSearch.mounted.call(search)
+  listeners.dispatchEvent(new Event("resize"))
+  assert.equal(search.measure.mock.callCount(), 1)
+  ToggleSearch.watch.settingsEnabled.call(search, false)
+  assert.equal(index.stop.mock.callCount(), 1)
+  ToggleSearch.watch.enabled.call(search, false)
+  assert.equal(index.stop.mock.callCount(), 2)
+  assert.equal(search.close.mock.callCount(), 1)
+  search.state.open = false
+  listeners.dispatchEvent(new Event("scroll"))
+  assert.equal(search.measure.mock.callCount(), 1)
+  ToggleSearch.beforeUnmount.call(search)
+  search.state.open = true
+  listeners.dispatchEvent(new Event("resize"))
+  assert.equal(search.measure.mock.callCount(), 1)
+  assert.equal(index.stop.mock.callCount(), 3)
+  assert.equal(index.load.mock.callCount(), 0)
 })
 
 test("search revokes cached labels on unauthorized response and ignores late reads", async () => {
@@ -111,4 +146,20 @@ test("tool search walks every depth and indexes other tool sections", () => {
   ] }])
   assert.deepEqual(nested.map(hit => hit.path), ["/parent", "/parent/child", "/parent/child/grandchild"])
   assert.equal(nested[2].context, "Parent · Child")
+})
+
+test("galaxy connections children appear in global search with Galaxy context", () => {
+  const entries = toolSearchEntries(catalogTools.filter(tool => tool.path === "/galaxy"))
+  assert.deepEqual(
+    entries.map(({ path, context }) => ({ path, context })),
+    [
+      { path: "/galaxy", context: "" },
+      { path: "/networks", context: "Galaxy Access & Connections" },
+      { path: "/bluetooth", context: "Galaxy Access & Connections" },
+      { path: "/bluetooth/uniden", context: "Galaxy Access & Connections" },
+      { path: "/bluetooth/controllers", context: "Galaxy Access & Connections" },
+    ],
+  )
+  assert.equal(searchSettings(entries, "uniden")[0].path, "/bluetooth/uniden")
+  assert.equal(searchSettings(entries, "controllers")[0].path, "/bluetooth/controllers")
 })

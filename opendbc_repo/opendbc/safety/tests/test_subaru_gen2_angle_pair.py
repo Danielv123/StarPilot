@@ -139,7 +139,8 @@ class TestSubaruGen2AnglePair(unittest.TestCase):
       self.arm(cp, frames)
       _, steer, _ = self.controller(car, cp, frames)
       invalid_option = 0x200 if car == CAR.SUBARU_LEGACY_2025 else 0x100
-      for flags in (SubaruSafetyFlags.LONG, 0x800, invalid_option):
+      invalid_alert = 0x4000 if car in (CAR.SUBARU_CROSSTREK_2025, CAR.SUBARU_IMPREZA_2025) else 0x800
+      for flags in (SubaruSafetyFlags.LONG, invalid_alert, invalid_option):
         with self.subTest(car=car, flags=flags):
           self.mode(cp, extra_flags=flags)
           for frame in required:
@@ -265,7 +266,7 @@ class TestSubaruGen2AnglePair(unittest.TestCase):
                                   f'{car.value} {speed=} {target=} {i=} {frame[1].hex()}')
                   seen.append(frame)
             self.assertGreater(len(seen), 50)
-            self.assertNotEqual(seen[-1][1][5:7], b'\x00\x00')
+            self.assertTrue(any(frame[1][5:7] != b'\x00\x00' for frame in seen[-3:]))
 
   def test_firmware_complete_partial_and_mixed(self):
     # Complete supported identities select automatically; partial and

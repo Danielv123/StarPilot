@@ -28,6 +28,7 @@ import uuid
 from openpilot.starpilot.replay.client import MAX_REQUEST, MAX_RESPONSE, MAX_WORKER_STATUS, encode, parse, receive, replay_root
 from openpilot.starpilot.replay.export import BITRATE_KBPS, EXPORT_TTL, MAX_EXPORT_BYTES, disk_budget
 from openpilot.starpilot.replay.timeline import file_identity, read_page
+from openpilot.starpilot.ui.native.renderer import FORCE_ENV
 from openpilot.tools.replay.display_clock import RECORD
 
 
@@ -39,7 +40,7 @@ CONTROL_SECONDS = 15.0
 STOP_GRACE_SECONDS = 1.5
 DISPLAY_KEYS = (
   'OnroadCustomizations', 'IsMetric', 'CameraView', 'DriverCamera', 'AlwaysOnDM', 'HidePersonalityAlerts', 'DeveloperSidebar',
-  'ShowBrakeStatus', 'PedalsOnUI', 'StockConfidenceBallWidget', 'HideLeadMarker', 'LeadInfo', 'LeadInfoMode',
+  'ShowBrakeStatus', 'WheelBrakeLights', 'BrakeLightVehicles', 'PedalsOnUI', 'StockConfidenceBallWidget', 'HideLeadMarker', 'LeadInfo', 'LeadInfoMode',
   'BlindSpotMetrics', 'SignalMetrics', 'ShowSpeedLimits', 'UseVienna', 'ShowCSCStatus', 'PIPPreviewEnabled',
   'PIPPreviewMask', 'PIPPreviewShowOnBlinker', 'PIPPreviewShowOnBSM', 'PIPPreviewInvert',
 )
@@ -425,9 +426,10 @@ class ReplayOwner:
     return self._snapshot(client)
 
   def _media(self, request):
+    from openpilot.starpilot.replay.media import MAX_BATCH_FRAGMENTS, media_descriptor, web_media_dir
     fields = {'op', 'sessionId', 'clientId', 'epoch', 'sequence'}
     count = request.get('count', 1)
-    if (set(request) not in (fields, fields | {'count'}) or type(count) is not int or not 1 <= count <= 8 or
+    if (set(request) not in (fields, fields | {'count'}) or type(count) is not int or not 1 <= count <= MAX_BATCH_FRAGMENTS or
         any(type(request.get(key)) is not int or request[key] < 0 for key in ('epoch', 'sequence'))):
       raise Rejected('invalid_request')
     self._owned(request)
@@ -436,7 +438,6 @@ class ReplayOwner:
       raise Rejected('not_offroad')
     if self.status.get('target') != 'web' or request['epoch'] != self.status['epoch'] or not self.status.get('mediaReady'):
       raise Rejected('epoch_changed')
-    from openpilot.starpilot.replay.media import media_descriptor, web_media_dir
     directory = self.session_dir
     if directory is None:
       raise Rejected('session_changed')
@@ -522,7 +523,7 @@ class ReplayOwner:
             self.timeline_identity = file_identity(directory / 'cache/timeline.jsonl')
           except (OSError, ValueError):
             self.status['timelineState'] = 'unavailable'
-      if self.status.get('purpose') == 'export':
+      if self.status.get('purpose') == 'export' and self.export is not None:
         phase, progress = value.get('exportState'), value.get('exportProgress')
         if phase is not None:
           if phase not in {'rendering', 'finalizing', 'ready'} or not _finite(progress) or not 0 <= progress <= 1:
@@ -680,7 +681,8 @@ class ReplayOwner:
         env.pop(key, None)
       env.update(OPENPILOT_PREFIX=prefix, PARAMS_ROOT=str(directory / 'params'), COMMA_CACHE=str(directory / 'cache'),
                  SP_REPLAY_CONTEXT='1', SP_REPLAY_CLOCK_PATH=str(ipc / 'display-clock'), STARPILOT_PROJECTION_READ_ONLY='1',
-                 STARPILOT_GALAXY_DISABLE='1', STARPILOT_CLOUD_DISABLED='1', BIG='1' if self.profile == 'large' else '0')
+                 STARPILOT_GALAXY_DISABLE='1', STARPILOT_CLOUD_DISABLED='1', BIG='1' if self.profile == 'large' else '0',
+                 DISABLE_COLOR_CORRECTION='1', **{FORCE_ENV: '1'})
       command = [sys.executable, '-m', 'openpilot.starpilot.replay.render', '--session-dir', str(directory),
                  '--route-id', route_id, '--data-dir', str(self.catalog.root), '--target', target, '--profile', self.profile]
       if segment is not None:
@@ -779,6 +781,8 @@ class ReplayOwner:
           raise Rejected('export_incomplete')
         destination = self.root / 'exports' / sid
         _owned_dir(destination)
+        if self.export is None:
+          raise Rejected('export_incomplete')
         path.replace(destination / 'replay.mp4')
         self.export.update(bytes=info.st_size)
     except Exception as failure:
@@ -815,7 +819,7 @@ class ReplayOwner:
       with self.lock:
         if reaped:
           previous_error = self.status.get('errorCode')
-          if export_budget:
+          if export_budget and self.export is not None:
             self.export.update(state='failed' if error else 'cancelled' if self.cancel.is_set() else 'ready',
                                error=error, expires=self.clock() + EXPORT_TTL)
           self.status = self._idle(error or previous_error)
@@ -824,7 +828,7 @@ class ReplayOwner:
           self.pending = None
           self.session_dir = None
         else:
-          if export_budget:
+          if export_budget and self.export is not None:
             self.export.update(state='failed', error=error or 'stop_unconfirmed')
           self.retained_lease = lease
           self.status.update(state='failed', errorCode=error or 'stop_unconfirmed', frameReady=False, mediaReady=False)

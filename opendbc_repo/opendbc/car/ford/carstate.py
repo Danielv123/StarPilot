@@ -87,6 +87,8 @@ class CarState(CarStateBase):
     ret.steerFaultTemporary = cp.vl["EPAS_INFO"]["EPAS_Failure"] == 1
     ret.steerFaultPermanent = cp.vl["EPAS_INFO"]["EPAS_Failure"] in (2, 3)
     ret.espDisabled = cp.vl["Cluster_Info1_FD1"]["DrvSlipCtlMde_D_Rq"] != 0  # 0 is default mode
+    # the PSCM stops lane assist (LaActAvail_D_Actl -> 0) when ABS is active
+    ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"])
 
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
@@ -224,7 +226,20 @@ class CarState(CarStateBase):
     if gps is not None:
       pt_messages += [(name, float("nan")) for name in gps.messages]
 
+    pt_signals = None
+    if CP.carFingerprint == CAR.FORD_ESCAPE_MK4_5:
+      # Decode the fields used by CarState on these high-rate frames. CANParser
+      # retains its checksum and counter fields and existing freshness checks.
+      pt_signals = {
+        "BrakeSysFeatures": ("Veh_V_ActlBrk", "VehVActlBrk_D_Qf"),
+        "Yaw_Data_FD1": ("VehYaw_W_Actl", "VehYawWActl_D_Qf"),
+        "DesiredTorqBrk": ("VehStop_D_Stat", "PrkBrkStatus", "AbsActv_B_Actl"),
+        "EngVehicleSpThrottle": ("ApedPos_Pc_ActlArb",),
+        "EPAS_INFO": ("SteeringColumnTorque", "EPAS_Failure"),
+        "EngBrakeData": ("BpedDrvAppl_D_Actl", "Veh_V_DsplyCcSet", "CcStat_D_Actl", "AccStopMde_D_Rq"),
+      }
+
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main),
+      Bus.pt: CANParser(dbc_name, pt_messages, CanBus(CP).main, signals=pt_signals),
       Bus.cam: CANParser(dbc_name, cam_messages, CanBus(CP).camera),
     }

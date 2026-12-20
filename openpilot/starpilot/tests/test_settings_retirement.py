@@ -1,7 +1,9 @@
 import unittest
+from tempfile import TemporaryDirectory
 import tempfile
 import json
 from pathlib import Path
+from openpilot.common.params import Params
 from openpilot.starpilot.lateral.tests.test_inferred_torque_overrides import SavedParams
 from openpilot.starpilot.settings_retirement import retire_settings, PROFILE_FLAGS
 from openpilot.starpilot.longitudinal.profile_document import default_personality_profiles, profile_document, migrate_profile_document
@@ -103,7 +105,7 @@ class TestSettingsRetirement(unittest.TestCase):
   def test_fresh_namespace_completes_and_preserves_later_choice(self):
     retire_settings(self.params)
     state = json.loads(self.params.get('SettingsRetirementState'))
-    self.assertEqual(set(state['completed']), {'cruise', 'profiles', 'display'})
+    self.assertEqual(set(state['completed']), {'cruise', 'profiles', 'display', 'driving_mode'})
     self.params.put_bool('ForceStops', True)
     retire_settings(self.params)
     self.assertEqual(self.params.get('ForceStops'), b'1')
@@ -187,12 +189,12 @@ class TestHighwaySmoothingEnrollment(unittest.TestCase):
         if saved is not None:
           params.put("HighwaySmoothingLevel", saved)
         retire_settings(params)
-        self.assertEqual(params.get("HighwaySmoothingLevel"), b"10.0")
+        self.assertEqual(params.get("HighwaySmoothingLevel"), None if saved is None else b"10.0")
         self.assertEqual(params.get("HighwaySmoothingZeroDefaultApplied"), b"1")
         self.assertEqual(params.get("SteerFriction"), b"0.123")
         self.assertEqual(params.get("HighwaySmoothingDefaultApplied"), b"1")
         retire_settings(SavedParams(root))
-        self.assertEqual(params.get("HighwaySmoothingLevel"), b"10.0")
+        self.assertEqual(params.get("HighwaySmoothingLevel"), None if saved is None else b"10.0")
         for chosen in (10., 6., 3.7, 1.):
           params.put("HighwaySmoothingLevel", chosen)
           retire_settings(SavedParams(root))
@@ -209,6 +211,7 @@ class TestHighwaySmoothingEnrollment(unittest.TestCase):
 
   def test_failed_strength_write_is_not_marked_complete(self):
     from unittest.mock import patch
+    self.params.put("HighwaySmoothingLevel", 4.)
     original_put = self.params.put
     def put(key, value, block=True):
       if key == "HighwaySmoothingLevel":
@@ -220,3 +223,29 @@ class TestHighwaySmoothingEnrollment(unittest.TestCase):
     retire_settings(self.params)
     self.assertEqual(self.params.get("HighwaySmoothingLevel"), b"10.0")
     self.assertEqual(self.params.get("HighwaySmoothingZeroDefaultApplied"), b"1")
+
+class TestEndToEndEnrollment(unittest.TestCase):
+  def test_migration_preserves_stop_options_and_safe_mode(self):
+    from dataclasses import replace
+
+    from openpilot.starpilot.conditional_mode.policy import ModeChoice
+    from openpilot.starpilot.conditional_mode.preferences import (
+      CEMOptions, SavedPreferences, decode_preferences, encode_preferences,
+    )
+    from openpilot.starpilot.settings_retirement import _retire_driving_modes
+
+    for old in (ModeChoice.STOCK, ModeChoice.CEM, ModeChoice.CCM):
+      with self.subTest(old=old), TemporaryDirectory() as root:
+        params = Params(root)
+        saved = SavedPreferences(mode=old, cem=CEMOptions(stop_lights=False, model_stop_s=5.5))
+        params.put("ConditionalModeConfig", json.loads(encode_preferences(saved)), block=True)
+        params.put_bool("ExperimentalMode", False, block=True)
+        params.put_bool("SafeMode", True, block=True)
+        issues = []
+        self.assertTrue(_retire_driving_modes(params, issues))
+        self.assertFalse(issues)
+        self.assertTrue(params.get_bool("ExperimentalMode"))
+        self.assertTrue(params.get_bool("SafeMode"))
+        self.assertEqual(decode_preferences(Path(params.get_param_path("ConditionalModeConfig")).read_bytes()),
+                         replace(saved, mode=ModeChoice.STOCK))
+        self.assertTrue(_retire_driving_modes(params, issues))

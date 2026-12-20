@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import random
+import signal
+import subprocess
+import sys
 import unittest
 import numpy as np
 
@@ -11,6 +14,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.can import CANDefine
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import MAX_WRONG_COUNTERS, away_round, round_speed, speeds_within_delta
+from opendbc.safety.tests.libsafety import libsafety_py
 
 MSG_DAS_steeringControl = 0x488
 MSG_APS_eacMonitor = 0x27d
@@ -22,6 +26,63 @@ def round_angle(apply_angle, can_offset=0):
   # 0.49999_ == 0.5
   rnd_offset = 1e-5 if apply_angle >= 0 else -1e-5
   return away_round(apply_angle_can + rnd_offset) * 0.1 - 1638.35
+
+
+class TestTeslaNativeCallbacks(unittest.TestCase):
+  def _assert_checksum_callback_finishes(self, param):
+    packet = common.CANPackerSafety('tesla_model3_party').make_can_msg_safety('DI_speed', 0, {'DI_vehicleSpeed': 0})
+    self.assertEqual((packet.addr, packet.bus, packet.data_len_code), (0x257, 0, 8))
+    try:
+      mutant = libsafety_py.libsafety.mutation_get_active_mutant()
+    except AttributeError:
+      mutant = None
+    script = """import sys
+from opendbc.car.structs import CarParams
+from opendbc.safety.tests.libsafety import libsafety_py
+libsafety_py.load(sys.argv[1])
+safety = libsafety_py.libsafety
+if sys.argv[2] != 'None':
+  safety.mutation_set_active_mutant(int(sys.argv[2]))
+print('NATIVE_SETUP_BEGIN', flush=True)
+status = safety.set_safety_hooks(CarParams.SafetyModel.tesla, int(sys.argv[3]))
+print('NATIVE_SETUP_RETURN', flush=True)
+if status != 0:
+  print('NATIVE_SETUP_ASSERTION', flush=True)
+  raise SystemExit(1)
+safety.init_tests()
+packet = libsafety_py.make_CANPacket(0x257, 0, bytes.fromhex(sys.argv[4]))
+print('NATIVE_CALLBACK_BEGIN', flush=True)
+accepted = safety.safety_rx_hook(packet)
+print('NATIVE_CALLBACK_RETURN', flush=True)
+raise SystemExit(0 if accepted else 1)
+"""
+    try:
+      result = subprocess.run([sys.executable, '-c', script, libsafety_py.libpath, str(mutant),
+                               str(param), bytes(packet.data[0:8]).hex()], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+      output = exc.stdout or b''
+      if isinstance(output, bytes):
+        output = output.decode(errors='replace')
+      setup_entered = 'NATIVE_SETUP_BEGIN' in output and 'NATIVE_SETUP_RETURN' not in output
+      if 'NATIVE_CALLBACK_BEGIN' not in output and not setup_entered:
+        raise RuntimeError('Native checksum probe did not reach its callback') from exc
+      self.fail('Native checksum callback did not finish within ten seconds')
+    setup_entered = 'NATIVE_SETUP_BEGIN' in result.stdout and 'NATIVE_SETUP_RETURN' not in result.stdout
+    if result.returncode == -signal.SIGSEGV and setup_entered:
+      self.fail('Native initialization faulted on a supported profile: ' + result.stderr)
+    entered = 'NATIVE_CALLBACK_BEGIN' in result.stdout
+    if result.returncode == -signal.SIGSEGV and entered and 'NATIVE_CALLBACK_RETURN' not in result.stdout:
+      self.fail('Native checksum callback faulted on a fully allocated valid packet: ' + result.stderr)
+    asserted = 'NATIVE_SETUP_ASSERTION' in result.stdout or 'NATIVE_CALLBACK_RETURN' in result.stdout
+    if result.returncode not in (0, 1) or not asserted:
+      raise RuntimeError(f'Native checksum probe infrastructure failure ({result.returncode}): {result.stdout}{result.stderr}')
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+  def test_stock_checksum_callback_finishes(self):
+    self._assert_checksum_callback_finishes(0)
+
+  def test_longitudinal_checksum_callback_finishes(self):
+    self._assert_checksum_callback_finishes(TeslaSafetyFlags.LONG_CONTROL)
 
 
 class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.LongitudinalAccelSafetyTest):
@@ -95,8 +156,8 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     return self.packer.make_can_msg_safety("ESP_B", 0, values)
 
   def _user_gas_msg(self, gas):
-    values = {"DI_accelPedalPos": gas}
-    return self.packer.make_can_msg_safety("DI_systemStatus", 0, values)
+    values = {"DI_accelPedalPressed": gas > 0}
+    return self.packer.make_can_msg_safety("DI_speed", 0, values)
 
   def _pcm_status_msg(self, enable, autopark_state=0):
     values = {
@@ -429,6 +490,65 @@ class TestTeslaLongitudinalSafety(TestTeslaSafetyBase):
     self.assertFalse(self._tx(self._long_control_msg(set_speed=10, accel_limits=(-1.1, -0.6))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.6, -1.1))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.1, -0.1))))
+
+  def test_accel_with_gas_pressed(self):
+    # The accelerator does not block acceleration limits: the request carries on under the pedal (the car shows
+    # OVERRIDE and follows the pedal), so it is already in place when the pedal comes up. Limits still apply.
+    self.safety.set_controls_allowed(True)
+    self._rx(self._user_gas_msg(50))
+    self._rx(self._user_gas_msg(50))
+    self.assertTrue(self.safety.get_gas_pressed_prev())
+    self.assertTrue(self.safety.get_controls_allowed())
+    for accel in (-1.5, 0.0, 1.2, self.MAX_ACCEL):
+      self.assertTrue(self._tx(self._accel_msg(accel)), accel)
+    self.assertFalse(self._tx(self._accel_msg(self.MAX_ACCEL + 0.5)))
+    self.assertFalse(self._tx(self._accel_msg(self.MIN_ACCEL - 0.5)))
+
+    for jerk_limits in ((-4.9, 0.0), (0.0, 4.9), (-4.9, 4.9)):
+      self.assertFalse(self._tx(self._long_control_msg(10, jerk_limits=jerk_limits, accel_limits=(1.2, 1.2))))
+
+    # Controls not allowed: only the inactive value, as without the pedal
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._accel_msg(1.2)))
+    self.assertTrue(self._tx(self._accel_msg(self.INACTIVE_ACCEL)))
+
+
+  def test_pedal_bit_chatter_with_confirmed_release(self):
+    def pedal_pos(percent):
+      return self.packer.make_can_msg_safety("DI_systemStatus", 0, {"DI_accelPedalPos": percent})
+
+    normal_jerk = self._long_control_msg(10, jerk_limits=(-4.9, 4.9), accel_limits=(-2.12, 0))
+    zero_jerk = self._long_control_msg(10, accel_limits=(-2.12, 0))
+    self._rx(self._pcm_status_msg(True))
+    self._rx(self._user_gas_msg(1))
+    self.assertFalse(self._tx(normal_jerk))  # No position sample yet
+    self._rx(pedal_pos(0))
+    for pressed in (1, 0, 1, 0, 1):
+      self._rx(self._user_gas_msg(pressed))
+      self.assertFalse(self.safety.get_gas_pressed_prev())
+      self.assertTrue(self._tx(normal_jerk))
+
+    self.safety.set_timer(30_001)
+    self.assertFalse(self._tx(normal_jerk))  # Stale position
+    self._rx(pedal_pos(0.4))
+    self._rx(self._user_gas_msg(0))
+    self.assertTrue(self.safety.get_gas_pressed_prev())
+    self.assertFalse(self._tx(normal_jerk))
+    self.assertTrue(self._tx(zero_jerk))
+
+    self._rx(pedal_pos(0))
+    takeover = self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": 4})
+    self._rx(takeover)
+    self.assertFalse(self._tx(normal_jerk))
+    self._rx(self._user_gas_msg(1))
+    self.assertTrue(self.safety.get_gas_pressed_prev())
+    self.assertFalse(self._tx(normal_jerk))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self._tx(normal_jerk))
+    self.safety.set_timer(230_002)
+    self._rx(pedal_pos(0))
+    self._rx(self._user_gas_msg(1))
+    self.assertFalse(self._tx(normal_jerk))  # Stale cruise state
 
 
 class TestTeslaIgnition(common.SafetyTestBase):

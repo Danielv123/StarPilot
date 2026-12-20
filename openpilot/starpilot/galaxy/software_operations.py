@@ -11,8 +11,6 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import COMMA_HARDWARE
@@ -20,9 +18,11 @@ from openpilot.common.params import Params
 from openpilot.common.vendor_manifest import validate_revision
 from openpilot.starpilot.galaxy.software_status import SoftwareStatus, SoftwareUnavailable
 from openpilot.starpilot.saved_source import read_saved
+from openpilot.starpilot.software.fast_update import CONFLICT_WARNING
+from openpilot.starpilot.software import save_me
 from openpilot.starpilot.software.update_control import UpdaterControlError
+from openpilot.starpilot.software.branches import branch_choices
 from openpilot.starpilot.software.preferences import AUTOMATIC_DOWNLOADS, automatic_downloads
-from openpilot.starpilot.software.auto_install import DEFAULT_CRON, InstallSettings, cron_fields, next_restart
 from openpilot.starpilot.software.history import METADATA_ROOT, commit_history, downloaded_versions, previous_version, release_notes, recent_versions
 
 
@@ -31,7 +31,7 @@ BRANCH_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/+@-]{0,127}\Z")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
 MAX_BRANCH_LIST = 32768
 MAX_BRANCHES = 256
-SOURCE_ACTIONS = frozenset(("update", "fast", "rollback", "versions", "version", "download-version"))
+SOURCE_ACTIONS = frozenset(("update-anyway", "update", "fast", "rollback", "versions", "version", "download-version"))
 PROCESS_TITLE = b"openpilot.system.updated.updated"
 
 
@@ -106,7 +106,7 @@ class UpdaterProcess:
     return self.current_identity() is not None
 
   def send(self, action: str, *, branch=None, commit=None, selected_commit=None) -> tuple[int, int]:
-    if action not in ("check", "download", "update", "fast", "rollback", "versions", "version", "download-version"):
+    if action not in ("check", "download", "update-anyway", "update", "fast", "rollback", "versions", "version", "download-version"):
       raise SoftwareOperationError("Invalid updater command", 400)
     with self.lock:
       pid = self._manager_pid()
@@ -116,7 +116,7 @@ class UpdaterProcess:
       try:
         if action in ('version', 'download-version'):
           self.control.send(pid, start, action, branch=branch, commit=commit, selected_commit=selected_commit)
-        elif action in ("update", "fast", "rollback", "versions"):
+        elif action in ("update-anyway", "update", "fast", "rollback", "versions"):
           self.control.send(pid, start, action, branch=branch, commit=commit)
         else:
           self.control.send(pid, start, action)
@@ -150,7 +150,7 @@ def _git_identity(path: Path) -> tuple[str, str] | None:
 class SoftwareOperations:
   def __init__(self, params=None, status=None, parked=None, process=None, *, finalized=FINALIZED,
                installed=BASEDIR, git_identity=_git_identity, clock=time.monotonic, history_reader=commit_history, refresh=None,
-               metadata=METADATA_ROOT, install_settings=None):
+               metadata=METADATA_ROOT):
     self.params = params if params is not None else Params()
     self.status = status if status is not None else SoftwareStatus(self.params)
     if parked is None:
@@ -166,7 +166,6 @@ class SoftwareOperations:
     self.finalized = Path(finalized)
     self.staging = self.finalized.parent / 'merged'
     self.metadata = Path(metadata)
-    self.install_settings = install_settings if install_settings is not None else InstallSettings()
     self.installed = Path(installed)
     self.git_identity = git_identity
     self.clock = clock
@@ -176,11 +175,26 @@ class SoftwareOperations:
     self._history = None
     self.lock = threading.RLock()
     self.selected_target: str | None = None
+    self._selected_at_target = None
     self.request: dict | None = None
     self._baseline: tuple | None = None
     self._started = 0.0
     self._fast_commit = None
     self._request_owner = None
+    self._seen_shared_id = None
+    self._saved_download = None
+    self._last_status = None
+
+  def _exception_text(self) -> str:
+    try:
+      value = self.params.get('LastUpdateException')
+      if isinstance(value, bytes):
+        value = value.decode('utf-8', errors='replace')
+      if not isinstance(value, str):
+        return ''
+      return ''.join(' ' if c in '\r\n\t' else c for c in value[:4096] if c.isprintable() or c in '\r\n\t').strip()
+    except (OSError, ValueError, TypeError):
+      return ''
 
   def _param(self, key: str, limit: int = 256) -> str | None:
     try:
@@ -229,7 +243,7 @@ class SoftwareOperations:
     except (OSError, RuntimeError, ValueError, TypeError):
       return False
 
-  def _ready(self, status: dict, target: str | None) -> bool:
+  def _ready(self, status: dict, target: str | None, *, final_identity=None) -> bool:
     try:
       marker = self.finalized.joinpath(".overlay_consistent").lstat()
       regular_marker = stat.S_ISREG(marker.st_mode)
@@ -240,7 +254,7 @@ class SoftwareOperations:
         status["updater"]["state"] != "idle" or
         not regular_marker):
       return False
-    final = self.git_identity(self.finalized)
+    final = final_identity if final_identity is not None else self.git_identity(self.finalized)
     current = self.git_identity(self.installed)
     if final is None or current is None or final[0] != target or final == current:
       return False
@@ -255,24 +269,48 @@ class SoftwareOperations:
     return True
 
   def _refresh_request(self, status: dict, current_owner=None, *, parked=False) -> None:
+    if self._saved_download is not None and self.request is not None and self.request['state'] != 'pending':
+      self.request, self._baseline, self._request_owner, self._started, self._fast_commit, self._seen_shared_id = self._saved_download
+      self._saved_download = None
+    shared = (status['updater'].get('fast') or {}).get('operation')
+    if self._seen_shared_id is not None:
+      if shared is not None and shared.get('id') == self._seen_shared_id:
+        shared = None
+      else:
+        self._seen_shared_id = None
+    if shared is not None and (shared['state'] == 'pending' or self.request is None or
+                               self.request['action'] not in ('check', 'versions', 'install')):
+      self.request = dict(shared)
+      if shared.get("expectedCommit") is not None:
+        self._fast_commit = shared["expectedCommit"]
+      return
     request = self.request
-    if self._baseline is None or request is None or request["state"] != "pending" or request["action"] == "install":
+    if request is not None and request['state'] == 'pending' and request['action'] == 'install':
+      if self._flag('DoReboot') is False:
+        request.update(state='failed', error='Restart was canceled before the update installed.')
+      return
+    if self._baseline is None or request is None or request["state"] != "pending":
       return
     state = status["updater"]["state"]
     check = (status['updater'].get('fast') or {}).get('check')
     if request['action'] in ('check', 'versions') and check is not None:
       completed = check.get('completedAt')
-      if (type(completed) in (int, float) and completed >= self._started and
-          (request['target'] is None or check['branch'] == request['target'])):
+      matching = request['target'] is None or check['branch'] == request['target']
+      if matching and type(completed) in (int, float) and completed >= self._started:
         if check['state'] == 'complete':
           request.update(state='complete', error=None)
         elif check['state'] == 'error':
           request.update(state='failed', error=check['detail'])
+        return
+      elif matching and check['state'] == 'checking':
+        if current_owner is not None and self._request_owner is not None and current_owner != self._request_owner:
+          request.update(state='failed', error='Metadata check was interrupted when the updater restarted. Retry the check.')
+        elif self.clock() - self._started > 90:
+          request.update(state='failed', error='Metadata check did not report completion. Retry the check.')
+        return
       elif current_owner is not None and self._request_owner is not None and current_owner != self._request_owner:
         request.update(state='failed', error='Metadata check was interrupted when the updater restarted. Retry the check.')
-      elif self.clock() - self._started > 90:
-        request.update(state='failed', error='Metadata check did not report completion. Retry the check.')
-      return
+        return
     if (request["action"] not in SOURCE_ACTIONS and request["target"] is not None and
         status["updater"]["targetBranch"] != request["target"]):
       request.update(state="failed", error="Updater target changed")
@@ -280,7 +318,7 @@ class SoftwareOperations:
          status["updater"]["failedCount"] > self._baseline[2]:
       error = "Updater reported a failure"
       try:
-        error = self._param("LastUpdateException", 4096) or error
+        error = self._exception_text() or error
       except SoftwareOperationError:
         pass
       request.update(state="failed", error=error)
@@ -317,7 +355,7 @@ class SoftwareOperations:
             status["updater"].get("fast") == {"stage": "error", "detail":
               "Update process restarted before completion; check the installed version and retry."}))):
       request.update(state="failed", error="Update was interrupted when the updater stopped. Retry while parked.")
-    elif self.clock() - self._started > 900:
+    elif self.clock() - self._started > (90 if request['action'] in ('check', 'versions') else 900):
       request.update(state="failed", error="Updater did not report completion")
 
   def _rollback_available(self):
@@ -331,21 +369,22 @@ class SoftwareOperations:
     except (OSError, subprocess.SubprocessError):
       return False
 
-  def snapshot(self, *, include_history: bool = True) -> dict:
+  def snapshot(self, *, include_history: bool = True, refresh_vehicle: bool = True) -> dict:
     with self.lock:
       try:
         status = self.status.snapshot()
       except SoftwareUnavailable:
         raise SoftwareOperationError("Updater status is unavailable", 503) from None
+      self._last_status = status
       identity_reader = getattr(self.process, "current_identity", None)
       current_owner = identity_reader() if callable(identity_reader) else None
       process = current_owner is not None if callable(identity_reader) else self.process.available()
       try:
-        fresh = self.refresh is None or self.refresh() is True
+        fresh = not refresh_vehicle or self.refresh is None or self.refresh() is True
       except (OSError, RuntimeError, ValueError, TypeError):
         fresh = False
       if not fresh:
-        admission = {'allowed': False, 'reason': 'Current vehicle status refresh failed'}
+        admission = {'allowed': False, 'reason': 'Waiting for fresh vehicle status. Update controls are paused.'}
       elif self.context is not None:
         admission = self.context.update_status(self._flag('IsOffroad') is True)
       else:
@@ -360,18 +399,25 @@ class SoftwareOperations:
       metadata_busy = fast.get('check', {}).get('state') == 'checking' or pending and self.request['action'] in ('check', 'versions')
       disabled_state = self._flag("DisableUpdates")
       disabled = disabled_state is not False
-      reboot = self._flag("DoReboot") is not False
+      reboot_state = self._flag("DoReboot")
+      reboot = reboot_state is not False
       usable = parked and updater_idle and not disabled and not pending and not reboot and process and not metadata_busy
       can_check = (parked and not disabled and not reboot and process and not metadata_busy and
                    status['updater']['state'] in ('idle', 'checking...', 'downloading...', 'finalizing update...') and
                    (not pending or self.request['action'] in ('download', 'download-version')))
+      if self.selected_target is not None and status["updater"]["targetBranch"] != self._selected_at_target:
+        self.selected_target = None
       target = self.selected_target or status["updater"]["targetBranch"] or status["installed"]["branch"]
       selected = target is not None and target in branches and status["updater"]["targetBranch"] == target
       reason = None
       if not parked:
         reason = admission['reason']
+      elif disabled_state is None:
+        reason = "Update settings are unavailable"
       elif disabled:
         reason = "Updates are disabled"
+      elif reboot_state is None:
+        reason = "Reboot status is unavailable"
       elif reboot:
         reason = "Reboot is pending"
       elif not process:
@@ -379,38 +425,40 @@ class SoftwareOperations:
       elif pending or not updater_idle or metadata_busy:
         reason = "Updater is busy"
       fast = status["updater"].get("fast") or {}
-      active = (status['updater']['state'] == 'updating...' or
+      active = ((fast.get('operation') or {}).get('state') == 'pending' or
+                status['updater']['state'] == 'updating...' or
                 status['updater']['state'] in ('downloading...', 'finalizing update...') and
                 fast.get('stage') not in ('complete', 'error'))
       stage = fast["stage"] if fast and active else status["updater"]["state"]
       if stage == "idle":
         stage = None
       detail = fast["detail"] if fast and active else ""
+      if not active and not pending and (status['updater']['failedCount'] or 0) > 0:
+        stage = 'error'
+        detail = (self._exception_text() or 'Updater reported a failure')[:512]
       if not process and not updater_idle:
         stage = "unavailable"
         detail = ("Waiting for the device updater service…" if COMMA_HARDWARE else
                   "Update checks require the device updater service, which is unavailable when Galaxy runs alone on a development computer.")
       elif self.request is not None and self.request.get("error") == "Updater did not report completion":
         stage, detail = "timed_out", "Request timed out; the updater may still be running"
-      install = self.install_settings.read()
+      if stage in ('unavailable', 'timed_out'):
+        active = False
       prepared = self.git_identity(self.finalized) if status["updater"]["finalizedUpdateReady"] else None
-      restart = next_restart(install["cron"], datetime.now(ZoneInfo(install.get("timezone", "UTC")))) if install and install["enabled"] and prepared else None
       return {
         "repository": self._repository(),
         "updaterAvailable": process, "progress": {"stage": stage, "detail": detail, "percent": fast.get('percent') if active else None,
                                                   **({'background': fast['background']} if active and 'background' in fast else {})},
-        "parked": parked, "availableBranches": branches, "selectedTarget": target,
+        "parked": parked, "availableBranches": branches, "branchChoices": branch_choices(branches), "selectedTarget": target,
+        "canUpdateAnyway": bool(usable and self.request and self.request['state'] == 'failed' and
+                                self.request['action'] in ('fast', 'update', 'rollback', 'version', 'update-anyway') and
+                                self.request['error'] == CONFLICT_WARNING),
         "canCheck": can_check, "canFastUpdate": usable and self._valid_branch(status["installed"]["branch"]), "canSelect": usable and bool(branches),
         "canRollback": usable and self._rollback_available(),
-        "canDownload": usable and selected, "canInstall": usable and selected and self._ready(status, target),
+        "canDownload": usable and selected, "canInstall": usable and selected and self._ready(status, target, final_identity=prepared),
         "reason": reason, "request": dict(self.request) if self.request is not None else None,
         "automaticDownloads": automatic_downloads(self.params), "canConfigure": parked and not reboot,
-        "automaticInstalls": install['enabled'] if install else None,
-        "restartSchedule": install['cron'] if install else DEFAULT_CRON,
-        "installPreferenceRevision": install['revision'] if install else None,
-        "restartTimezone": install.get("timezone", "UTC") if install else "UTC",
         "preparedCommit": prepared[1] if prepared else None,
-        "nextRestartAt": restart.isoformat() if restart else None,
         **({"history": self._history_snapshot(status)} if include_history else {}),
       }
 
@@ -475,50 +523,76 @@ class SoftwareOperations:
         raise SoftwareOperationError('Update preference could not be verified', 503)
       return self.snapshot()
 
-  def _install_preferences(self, payload: dict, authorized: Callable[[], bool]) -> dict:
-    if (set(payload) not in ({'action', 'automaticInstalls', 'restartSchedule', 'expectedRevision'},
-                             {'action', 'automaticInstalls', 'restartSchedule', 'expectedRevision', 'restartTimezone'}) or
-        type(payload['automaticInstalls']) is not bool or type(payload['restartSchedule']) is not str or
-        payload['expectedRevision'] is not None and
-        (type(payload['expectedRevision']) is not str or not re.fullmatch('[0-9a-f]{32}', payload['expectedRevision']))):
-      raise SoftwareOperationError('Invalid install preferences', 400)
-    try:
-      cron_fields(payload['restartSchedule'])
-      if 'restartTimezone' in payload:
-        if not isinstance(payload['restartTimezone'], str) or len(payload['restartTimezone']) > 128:
-          raise ValueError('Invalid timezone')
-        ZoneInfo(payload['restartTimezone'])
-    except (ValueError, ZoneInfoNotFoundError) as error:
-      raise SoftwareOperationError(str(error), 400) from error
+  def _save_me(self, payload: dict, authorized: Callable[[], bool]) -> dict:
+    if set(payload) != {"action", "confirmation"} or payload["confirmation"] != save_me.CONFIRMATION:
+      raise SoftwareOperationError(f"Type {save_me.CONFIRMATION} to run Save Me", 400)
     with self.lock:
       if not authorized():
-        raise SoftwareOperationError('Session expired', 403)
-      if not self._parked() or self._flag('DoReboot') is not False:
-        raise SoftwareOperationError('Park the vehicle to change install preferences', 409)
-      def admitted():
-        return authorized() and self._parked() and self._flag('DoReboot') is False
+        raise SoftwareOperationError("Session expired", 403)
+      if not save_me.available():
+        raise SoftwareOperationError("Save Me is unavailable on this device", 503)
       try:
-        self.install_settings.save(payload['automaticInstalls'], payload['restartSchedule'], payload['expectedRevision'], admitted,
-                                   timezone=payload.get('restartTimezone'))
-      except PermissionError as error:
-        raise SoftwareOperationError(str(error), 403) from error
-      except ValueError as error:
-        raise SoftwareOperationError(str(error), 409) from error
-      return self.snapshot()
+        self._refresh_request(self.status.snapshot(), self._current_owner())
+      except SoftwareUnavailable:
+        raise SoftwareOperationError('Updater status is unavailable', 503) from None
+      if self._param("UpdaterState") not in (None, "idle") or self.request is not None and self.request.get("state") == "pending":
+        raise SoftwareOperationError("Wait for the software operation to finish before running Save Me", 409)
+      if any(self._flag(key) is not False for key in ("DoUninstall", "DoShutdown", "DoReboot")):
+        raise SoftwareOperationError("A device restart, shutdown or reset is already pending", 409)
+      if (self.refresh is not None and self.refresh() is not True) or not self._parked():
+        raise SoftwareOperationError("Park the vehicle before running Save Me", 409)
+      if not authorized():
+        raise SoftwareOperationError("Session expired", 403)
+      try:
+        save_me.request()
+      except FileExistsError:
+        raise SoftwareOperationError("Save Me is already pending", 409) from None
+      except OSError:
+        raise SoftwareOperationError("Could not start Save Me", 503) from None
+      return {"resetRequested": True}
+
+  def _restart(self, payload: dict, authorized: Callable[[], bool]) -> dict:
+    if payload != {"action": "restart", "confirmed": True} or payload["confirmed"] is not True:
+      raise SoftwareOperationError("Confirm the device restart first", 400)
+    with self.lock:
+      if not authorized():
+        raise SoftwareOperationError("Session expired", 403)
+      if not COMMA_HARDWARE:
+        raise SoftwareOperationError("Restart is unavailable on this device", 503)
+      try:
+        self._refresh_request(self.status.snapshot(), self._current_owner())
+      except SoftwareUnavailable:
+        raise SoftwareOperationError('Updater status is unavailable', 503) from None
+      if self._param("UpdaterState") not in (None, "idle") or self.request is not None and self.request.get("state") == "pending":
+        raise SoftwareOperationError("Wait for the software operation to finish before restarting", 409)
+      try:
+        save_pending = save_me.REQUEST.exists()
+      except OSError:
+        raise SoftwareOperationError('Save Me status is unavailable', 503) from None
+      if any(self._flag(key) is not False for key in ("DoUninstall", "DoShutdown", "DoReboot")) or save_pending:
+        raise SoftwareOperationError("A device restart, shutdown or reset is already pending", 409)
+      if (self.refresh is not None and self.refresh() is not True) or not self._parked():
+        raise SoftwareOperationError("Park the vehicle before restarting", 409)
+      if not authorized():
+        raise SoftwareOperationError("Session expired", 403)
+      self.params.put_bool("DoReboot", True, block=True)
+      return {"restartRequested": True}
 
   def action(self, action: str, payload: object, *, authorized: Callable[[], bool]) -> dict:
     if (type(payload) is not dict or type(action) is not str or
-        action not in ("check", "download", "select", "install", "preferences", "install-preferences", "update", "fast", "rollback",
-                       "versions", "version", "download-version")):
+        action not in ("check", "download", "select", "install", "preferences", "update-anyway", "update", "fast", "rollback",
+                       "versions", "version", "download-version", "save-me", "restart")):
       raise SoftwareOperationError("Invalid software action", 400)
     assert isinstance(payload, dict)
     payload = dict(payload)
     if payload.get("action") != action or any(type(key) is not str for key in payload):
       raise SoftwareOperationError("Invalid software action", 400)
+    if action == 'save-me':
+      return self._save_me(payload, authorized)
+    if action == 'restart':
+      return self._restart(payload, authorized)
     if action == 'preferences':
       return self._preferences(payload, authorized)
-    if action == 'install-preferences':
-      return self._install_preferences(payload, authorized)
     fields = set(payload) - {"action"}
     if action == "check":
       if fields:
@@ -550,8 +624,12 @@ class SoftwareOperations:
         raise SoftwareOperationError("Selected updater target changed", 409)
       if action in SOURCE_ACTIONS:
         identity = self.git_identity(self.installed)
+        request = self.request
+        if action == 'update-anyway' and (not view['canUpdateAnyway'] or request is None or request['target'] != branch or
+                                           identity is None or identity[1] != self._fast_commit):
+          raise SoftwareOperationError("The update warning expired. Check for updates again.", 409)
         if (identity is None or not self._valid_branch(identity[0]) or
-            (action in ("update", "fast", "versions", "version", "download-version") and
+            (action in ("update-anyway", "update", "fast", "versions", "version", "download-version") and
              branch != identity[0] and branch not in view["availableBranches"]) or
             (action == "rollback" and (branch != identity[0] or not view["canRollback"]))):
           raise SoftwareOperationError("Installed checkout or update target is unavailable", 409)
@@ -573,14 +651,16 @@ class SoftwareOperations:
         raise SoftwareOperationError("Updater state changed", 409)
       if action == 'versions':
         self.selected_target = branch
+        self._selected_at_target = current['updater']['targetBranch']
       if action == "select":
         self.params.put("UpdaterTargetBranch", branch, block=True)
         self.selected_target = branch
+        self._selected_at_target = branch
         return self.snapshot()
       accepted_owner = None
       request_started = self.clock()
       if action == "install":
-        status = self.status.snapshot()
+        status = current
         if not self._ready(status, branch) or self._flag("DoReboot") is not False:
           raise SoftwareOperationError("Update is no longer ready", 409)
         if not authorized() or not self._parked():
@@ -591,7 +671,7 @@ class SoftwareOperations:
           raise SoftwareOperationError("Selected version changed; refresh before installing", 409)
         self.params.put_bool("DoReboot", True, block=True)
       else:
-        status = self.status.snapshot()
+        status = current
         baseline = (status["updater"]["lastSuccessAt"], status["updater"]["lastFetchAt"],
                     status["updater"]["failedCount"])
         if not authorized() or not self._parked():
@@ -610,6 +690,11 @@ class SoftwareOperations:
             accepted_owner = self.process.send(action, branch=branch, commit=identity[1])
         else:
           accepted_owner = self.process.send(action)
+      shared = (status['updater'].get('fast') or {}).get('operation')
+      if (metadata_action and self.request is not None and self.request.get('state') == 'pending' and
+          self.request.get('action') in ('download', 'download-version')):
+        self._saved_download = (self.request, self._baseline, self._request_owner, self._started, self._fast_commit, self._seen_shared_id)
+      self._seen_shared_id = shared.get('id') if shared else None
       self.request = {"id": secrets.token_hex(8), "action": action,
                       "target": branch if branch is not None else status["updater"]["targetBranch"],
                       "state": "pending", "error": None}
@@ -618,7 +703,28 @@ class SoftwareOperations:
       self._baseline = baseline if action != "install" else None
       self._request_owner = accepted_owner
       self._started = request_started
-      return self.snapshot(include_history=not metadata_action)
+      # The request has already passed fresh parked admission; don't wait for another sample to acknowledge it.
+      try:
+        return self.snapshot(include_history=not metadata_action, refresh_vehicle=False)
+      except (SoftwareOperationError, SoftwareUnavailable):
+        self._last_status = status
+        return {**view, 'request': dict(self.request), 'canCheck': False, 'canFastUpdate': False,
+                'canDownload': False, 'canSelect': False, 'canInstall': False, 'canRollback': False,
+                'canUpdateAnyway': False, 'reason': 'Updater is busy'}
+
+  def _current_owner(self):
+    reader = getattr(self.process, 'current_identity', None)
+    return reader() if callable(reader) else None
+
+  def snapshot_with_status(self, **kwargs):
+    with self.lock:
+      operations = self.snapshot(**kwargs)
+      return self._last_status, operations
+
+  def action_with_status(self, action, payload, *, authorized):
+    with self.lock:
+      result = self.action(action, payload, authorized=authorized)
+      return self._last_status, result
 
   def close(self) -> None:
     if self.context is not None:

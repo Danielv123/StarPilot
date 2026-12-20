@@ -182,7 +182,9 @@ def test_image_head_units_get_the_turn_arrow_at_their_size():
   feed.value = GUIDING
   tick(stream, now)
   turn = parse_fields(next(body for _, kind, body in session.sent if kind == ns.NAV_TURN))
-  assert turn[4][0].startswith(b'\x89PNG')
+  image = turn[4][0]
+  assert isinstance(image, bytes)
+  assert image.startswith(b'\x89PNG')
 
 
 def test_enum_head_units_get_no_image(nav):
@@ -239,6 +241,20 @@ def test_native_focus_pauses_updates_and_projected_focus_resends(nav):
   assert stream.handle(0, 0x0e, {1: [2]})
   tick(stream, now)
   assert [kind for _, kind, _ in session.sent] == [ns.NAV_STATUS, ns.NAV_TURN, ns.NAV_NOTIFICATION, ns.NAV_DISTANCE, ns.NAV_CURRENT_POSITION]
+
+
+def test_repeated_projected_focus_does_not_resend_guidance(nav):
+  stream, session, feed, now = nav
+  start(stream, session, now)
+  feed.value = GUIDING
+  tick(stream, now)
+  assert stream.handle(0, 0x0e, {1: [2]})
+  tick(stream, now)
+  session.sent.clear()
+  for _ in range(5):
+    assert stream.handle(0, 0x0e, {1: [2]})
+    tick(stream, now, 0.01)
+  assert session.sent == []
 
 
 def test_repeated_cluster_start_resends_current_guidance(nav):

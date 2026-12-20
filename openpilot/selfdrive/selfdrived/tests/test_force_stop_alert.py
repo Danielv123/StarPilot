@@ -1,4 +1,4 @@
-"""Force Stop hold uses fresh dedicated transport and clears on physical release."""
+"""Enhanced Stop hold uses fresh dedicated transport and clears on physical release."""
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -8,9 +8,10 @@ from openpilot.common.params import Params
 from opendbc.car import structs
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, Priority
+from openpilot.starpilot.aol.runtime import AxisDecision
 from openpilot.starpilot.controllers.mode_actions import SwitchbackCooldown
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
-from openpilot.starpilot.longitudinal.force_stop_alert import HoldAlertState
+from openpilot.starpilot.longitudinal.enhanced_stop_alert import HoldAlertState
 
 NOW = 10_000_000_000
 
@@ -42,6 +43,7 @@ class Sources:
 
 def fixture():
   drive = SelfdriveD.__new__(SelfdriveD)
+  drive.aol_axis_decision = AxisDecision()
   drive.CP = structs.CarParams(openpilotLongitudinalControl=True)
   drive.enabled, drive.personality, drive.is_metric = True, log.LongitudinalPersonality.standard, False
   vars(drive)['state_machine'] = NS(current_alert_types=[ET.WARNING], soft_disable_timer=0)
@@ -63,6 +65,14 @@ class TestForceStopAlert(unittest.TestCase):
     with patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now):
       drive.update_alerts(cs)
     return drive.AM.current_alert
+
+  def test_alert_cycle_never_reads_cooldown_from_disk(self):
+    drive, cs = fixture()
+    drive.params.get = Mock(return_value='2')
+    drive._refresh_switchback_cooldown(NOW + 1_000_000_000)
+    self.assertEqual(drive.switchback_cooldown_ns, 120_000_000_000)
+    drive.params.get.side_effect = AssertionError("disk read during alert publication")
+    self.update(drive, cs, NOW + 3_000_000_000)
 
   def test_hold_transport_defaults_false(self):
     self.assertFalse(messaging.new_message('starpilotLongitudinalPlan').starpilotLongitudinalPlan.forceStopHolding)

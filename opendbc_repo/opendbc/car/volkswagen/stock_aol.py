@@ -2,6 +2,7 @@
 from opendbc.car import Bus, structs
 from opendbc.car.volkswagen.values import CAR, DBC, VolkswagenFlags
 
+GATEWAY_LONG = 0x40
 AOL_WORD = 8
 MANUAL_WORD = 16
 DIRECT_WORD = 32
@@ -26,22 +27,27 @@ def safety_config(cp):
 
 
 def _qualified(cp, *, marked_only=False, longitudinal=False):
-  if (cp is None or cp.brand != "volkswagen" or cp.carFingerprint not in MQB_CARS or
+  if (cp is None or cp.brand != "volkswagen" or bool(cp.openpilotLongitudinalControl) != longitudinal or
+      bool(cp.pcmCruise) == longitudinal or cp.carFingerprint not in MQB_CARS or
       cp.passive or cp.notCar or cp.dashcamOnly or cp.flags & ~KNOWN_FLAGS or
-      cp.steerControlType != structs.CarParams.SteerControlType.torque or
-      cp.transmissionType not in (structs.CarParams.TransmissionType.automatic, structs.CarParams.TransmissionType.manual,
-                                 structs.CarParams.TransmissionType.direct) or
-      cp.networkLocation not in (structs.CarParams.NetworkLocation.gateway, structs.CarParams.NetworkLocation.fwdCamera) or
-      bool(cp.openpilotLongitudinalControl) != longitudinal or bool(cp.pcmCruise) == longitudinal or
-      (longitudinal and (cp.networkLocation != structs.CarParams.NetworkLocation.gateway or not cp.alphaLongitudinalAvailable))):
+      cp.steerControlType != structs.CarParams.SteerControlType.torque):
     return False
-  word = AOL_WORD | (MANUAL_WORD if cp.transmissionType == structs.CarParams.TransmissionType.manual else 0)
-  word |= DIRECT_WORD if cp.transmissionType == structs.CarParams.TransmissionType.direct else 0
+  transmission = cp.transmissionType
+  location = cp.networkLocation
+  if (transmission not in (structs.CarParams.TransmissionType.automatic, structs.CarParams.TransmissionType.manual,
+                           structs.CarParams.TransmissionType.direct) or
+      location not in (structs.CarParams.NetworkLocation.gateway, structs.CarParams.NetworkLocation.fwdCamera) or
+      (longitudinal and (location != structs.CarParams.NetworkLocation.gateway or not cp.alphaLongitudinalAvailable))):
+    return False
+  word = AOL_WORD | (MANUAL_WORD if transmission == structs.CarParams.TransmissionType.manual else 0)
+  word |= DIRECT_WORD if transmission == structs.CarParams.TransmissionType.direct else 0
   word |= int(longitudinal)
   safety = safety_config(cp)
+  if longitudinal and safety is not None and safety.safetyParam & GATEWAY_LONG:
+    word |= GATEWAY_LONG
   return (safety is not None and safety.safetyModel == structs.CarParams.SafetyModel.volkswagen and
           (cp.alternativeExperience == 32 and safety.safetyParam == word or
-           not marked_only and cp.alternativeExperience == 0 and safety.safetyParam == int(longitudinal)))
+           not marked_only and cp.alternativeExperience == 0 and safety.safetyParam == (int(longitudinal) | (word & GATEWAY_LONG))))
 
 
 def temporary_restriction(cp, state):

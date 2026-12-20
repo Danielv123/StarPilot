@@ -1,20 +1,21 @@
 import math
 import time
-from functools import wraps
+from functools import lru_cache, wraps
 from collections import OrderedDict
 
 import numpy as np
 from openpilot.starpilot.ui.raylib import rl
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
-from openpilot.selfdrive.ui.mici.onroad import blend_colors
+from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH, blend_colors
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.shader_polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.starpilot.ui.torque_feedback import accord_angle_error_bar, accord_angle_error_fraction
 
 # TODO: arc_bar_pts doesn't consider rounded end caps part of the angle span
-TORQUE_ANGLE_SPAN = 12.7  # degrees on the default 476 px camera view; narrower views beside the navigation panel scale down
+TORQUE_ANGLE_SPAN = 12.7
 
 DEBUG = False
 
@@ -44,6 +45,16 @@ def quantized_lru_cache(maxsize=128):
   return decorator
 
 
+@lru_cache(maxsize=8)
+def _cap_trig(left: bool, segments: int):
+  # The local quarter circles are identical for every bar angle and radius.
+  start = 180 if left else 90
+  top = np.deg2rad(np.linspace(start, start - 90, segments + 2))[1:-1]
+  start = -90 if left else 0
+  bottom = np.deg2rad(np.linspace(start, start - 90, segments + 1))[:-1]
+  return np.cos(top), np.sin(top), np.cos(bottom), np.sin(bottom)
+
+
 @quantized_lru_cache(maxsize=256)
 def arc_bar_pts(r_mid: float, thickness: float,
                 a0_deg: float, a1_deg: float,
@@ -69,12 +80,9 @@ def arc_bar_pts(r_mid: float, thickness: float,
       rl.draw_circle(int(ex), int(ey), 2, rl.WHITE)
 
     # sweep 90° in the local (t,n) frame: from outer edge toward inside
-    if not left:
-      alpha = np.deg2rad(np.linspace(90, 0, cap_segs + 2))[1:-1]
-    else:
-      alpha = np.deg2rad(np.linspace(180, 90, cap_segs + 2))[1:-1]
-    cap_end = np.c_[ex + np.cos(alpha) * cap_radius * tx + np.sin(alpha) * cap_radius * nx,
-                    ey + np.cos(alpha) * cap_radius * ty + np.sin(alpha) * cap_radius * ny]
+    cos_top, sin_top, cos_bottom, sin_bottom = _cap_trig(left, cap_segs)
+    cap_end = np.column_stack((ex + cos_top * cap_radius * tx + sin_top * cap_radius * nx,
+                               ey + cos_top * cap_radius * ty + sin_top * cap_radius * ny))
 
     # bottom quarter (inner corner) at a1
     ex2 = mx + nx * (-half + cap_radius)
@@ -82,20 +90,9 @@ def arc_bar_pts(r_mid: float, thickness: float,
     if DEBUG:
       rl.draw_circle(int(ex2), int(ey2), 2, rl.WHITE)
 
-    if not left:
-      alpha2 = np.deg2rad(np.linspace(0, -90, cap_segs + 1))[:-1]  # include 0 once, exclude -90
-    else:
-      alpha2 = np.deg2rad(np.linspace(90 - 90 - 90, 0 - 90 - 90, cap_segs + 1))[:-1]
-    cap_end_bot = np.c_[ex2 + np.cos(alpha2) * cap_radius * tx + np.sin(alpha2) * cap_radius * nx,
-                        ey2 + np.cos(alpha2) * cap_radius * ty + np.sin(alpha2) * cap_radius * ny]
-
-    # append to the top quarter
-    if not left:
-      cap_end = np.vstack((cap_end, cap_end_bot))
-    else:
-      cap_end = np.vstack((cap_end_bot, cap_end))
-
-    return cap_end
+    cap_end_bot = np.column_stack((ex2 + cos_bottom * cap_radius * tx + sin_bottom * cap_radius * nx,
+                                   ey2 + cos_bottom * cap_radius * ty + sin_bottom * cap_radius * ny))
+    return np.concatenate((cap_end_bot, cap_end) if left else (cap_end, cap_end_bot))
 
   if a1_deg < a0_deg:
     a0_deg, a1_deg = a1_deg, a0_deg
@@ -113,24 +110,25 @@ def arc_bar_pts(r_mid: float, thickness: float,
 
   # outer arc a0→a1
   ang_o = np.deg2rad(np.linspace(a0_deg, a1_deg, arc_segs + 1))
-  outer = np.c_[np.cos(ang_o) * (r_mid + half),
-                np.sin(ang_o) * (r_mid + half)]
+  outer = np.column_stack((np.cos(ang_o) * (r_mid + half), np.sin(ang_o) * (r_mid + half)))
 
   # end cap at a1
   cap_end = get_cap(False, a1_deg)
 
   # inner arc a1→a0
   ang_i = np.deg2rad(np.linspace(a1_deg, a0_deg, arc_segs + 1))
-  inner = np.c_[np.cos(ang_i) * (r_mid - half),
-                np.sin(ang_i) * (r_mid - half)]
+  inner = np.column_stack((np.cos(ang_i) * (r_mid - half), np.sin(ang_i) * (r_mid - half)))
 
   # start cap at a0
   cap_start = get_cap(True, a0_deg)
 
-  pts = np.vstack((outer, cap_end, inner, cap_start, outer[:1])).astype(np.float32)
-
-  # Rotate to start from middle of cap for proper triangulation
-  pts = np.roll(pts, cap_segs, axis=0)
+  # Start in the middle of the cap for triangulation. The closing point counts toward the rotation.
+  if cap_segs:
+    split = len(cap_start) - cap_segs + 1
+    parts = (cap_start[split:], outer[:1], outer, cap_end, inner, cap_start[:split])
+  else:
+    parts = (outer, cap_end, inner, outer[:1])
+  pts = np.concatenate(parts, dtype=np.float32)
 
   if DEBUG:
     n = len(pts)
@@ -162,6 +160,18 @@ class TorqueBar(Widget):
     if self._demo:
       return
 
+    # Accord on the angle-loop EPS firmware: the bar is the angle error the setpoint carries,
+    # (setpoint sent - wheel angle) / the carcontroller's error clip at this speed, so full
+    # scale means the clip is binding.  Sign follows the torque branch: bar points the way the EPS pulls.
+    if accord_angle_error_bar(ui_state.CP):
+      car_state = ui_state.sm['carState']
+      if not ui_state.sm['carControl'].latActive:
+        self._torque_filter.update(0.0)
+      else:
+        setpoint = ui_state.sm['carOutput'].actuatorsOutput.steeringAngleDeg
+        self._torque_filter.update(accord_angle_error_fraction(setpoint, car_state.steeringAngleDeg, car_state.vEgoRaw))
+      return
+
     # torque line
     if ui_state.sm['controlsState'].lateralControlState.which() in ('angleState', 'curvatureState'):
       controls_state = ui_state.sm['controlsState']
@@ -180,12 +190,10 @@ class TorqueBar(Widget):
       lateral_acceleration = actual_lateral_accel - roll_compensation
       max_lateral_acceleration = ui_state.CP.maxLateralAccel if ui_state.CP else DEFAULT_MAX_LAT_ACCEL
 
-      if not car_control.latActive:
-        self._torque_filter.update(0.0)
-      else:
-        self._torque_filter.update(np.clip((lateral_acceleration + accel_diff) / max_lateral_acceleration, -1, 1))
+      torque = (lateral_acceleration + accel_diff) / max_lateral_acceleration if car_control.latActive else 0.0
     else:
-      self._torque_filter.update(-ui_state.sm['carOutput'].actuatorsOutput.torque)
+      torque = -ui_state.sm['carOutput'].actuatorsOutput.torque
+    self._torque_filter.update(0.0 if math.isnan(torque) else max(-1.0, min(1.0, float(torque))))
 
   def _render(self, rect: rl.Rectangle) -> None:
     # adjust y pos with torque
@@ -206,7 +214,7 @@ class TorqueBar(Widget):
     # draw curved line polygon torque bar
     torque_line_radius = 1200
     top_angle = -90
-    torque_bg_angle_span = self._torque_line_alpha_filter.x * TORQUE_ANGLE_SPAN * rect.width / 476
+    torque_bg_angle_span = self._torque_line_alpha_filter.x * TORQUE_ANGLE_SPAN * rect.width / (gui_app.width - SIDE_PANEL_WIDTH)
     torque_start_angle = top_angle - torque_bg_angle_span / 2
     torque_end_angle = top_angle + torque_bg_angle_span / 2
     # centerline radius & center (you already have these values)
@@ -235,12 +243,12 @@ class TorqueBar(Widget):
     # fade to orange as we approach max torque
     start_color = blend_colors(
       rl.Color(255, 255, 255, int(255 * 0.9 * self._torque_line_alpha_filter.x)),
-      rl.Color(255, 200, 0, int(255 * self._torque_line_alpha_filter.x)),  # yellow
+      rl.Color(255, 115, 0, int(255 * self._torque_line_alpha_filter.x)),  # orange
       max(0, abs(self._torque_filter.x) - 0.75) * 4,
     )
     end_color = blend_colors(
       rl.Color(255, 255, 255, int(255 * 0.9 * self._torque_line_alpha_filter.x)),
-      rl.Color(255, 115, 0, int(255 * self._torque_line_alpha_filter.x)),  # orange
+      rl.Color(255, 200, 0, int(255 * self._torque_line_alpha_filter.x)),  # yellow
       max(0, abs(self._torque_filter.x) - 0.75) * 4,
     )
 

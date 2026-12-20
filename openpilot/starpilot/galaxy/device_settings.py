@@ -6,7 +6,7 @@ from openpilot.starpilot.ui.calibration_reset import calibration_reset
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.system.starport import head_unit_fixes
-from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsState
+from openpilot.starpilot.ui.feature_settings_state import HEADING_PREFIX, FeatureRow, FeatureSettingsState, SettingLevel
 
 
 STARPORT_WIFI_KEY = "StarPortDedicatedWifi"
@@ -29,6 +29,15 @@ STARPORT_UNACKED_VIDEO_DESCRIPTION = ("Experimental. For a car that shows video 
                                       "and reconnects every few seconds. Sends video without waiting for acknowledgments, on " +
                                       "H.264 or H.265. Applies from the next StarPort connection.")
 STARPORT_PATIENT_TCP_KEY = "StarPortPatientConnect"
+STARPORT_WIRED_HANDSFREE_KEY = "StarPortWiredHandsFree"
+STARPORT_WIRED_HANDSFREE_DESCRIPTION = ("Experimental. For a car that stays on its own screen over USB, or shows Bluetooth connecting. " +
+                                        "Connects hands-free to the car and sends the Bluetooth pairing request before asking for the " +
+                                        "screen, as a phone does. Pair the comma in the car's Bluetooth menu first. It may take the " +
+                                        "car's hands-free link from your phone. Applies from the next StarPort connection.")
+STARPORT_USB_PHONE_KEY = "StarPortUsbPhone"
+STARPORT_USB_PHONE_DESCRIPTION = ("Experimental. For a car that sees the comma over USB but never starts Android Auto. Presents the " +
+                                  "comma to the car as an Android phone until the car asks for Android Auto, as a phone plugged " +
+                                  "into its port does. Applies from the next StarPort connection.")
 STARPORT_PATIENT_TCP_DESCRIPTION = ("Experimental. For a wireless adapter that hands over its Wi-Fi but then refuses the connection, " +
                                     "as if it is still starting up. Keeps trying for up to a minute instead of about 15 seconds. " +
                                     "Applies from the next StarPort connection.")
@@ -60,42 +69,46 @@ class DeviceSettingsOwner:
     held = "Park the vehicle to change this setting."
     rows = []
     status = self._starport_status()
-    if status is not None:
-      enabled, hevc = bool(status.get("dedicated_wifi_interface")), bool(status.get("allow_hevc"))
-      rows.append(FeatureRow(STARPORT_WIFI_KEY, "Stay on Wi-Fi", "On" if enabled else "Off", b"1" if enabled else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_WIFI_DESCRIPTION if parked else held, default_value="On"))
-      rows.append(FeatureRow(STARPORT_HEVC_KEY, "Allow H.265 video", "On" if hevc else "Off", b"1" if hevc else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_HEVC_DESCRIPTION if parked else held, default_value="Off"))
-      keyframe_test = bool(status.get("keyframe_test"))
-      rows.append(FeatureRow(STARPORT_KEYFRAME_TEST_KEY, "Keyframe-only video test", "On" if keyframe_test else "Off",
-                             b"1" if keyframe_test else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_KEYFRAME_TEST_DESCRIPTION if parked else held,
-                             default_value="Off"))
-      tall_hevc = bool(status.get("tall_hevc"))
-      rows.append(FeatureRow(STARPORT_TALL_HEVC_KEY, "H.265 at 1080x1920", "On" if tall_hevc else "Off", b"1" if tall_hevc else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_TALL_HEVC_DESCRIPTION if parked else held,
-                             default_value="Off"))
-      unacked_video = bool(status.get("unacked_video"))
-      rows.append(FeatureRow(STARPORT_UNACKED_VIDEO_KEY, "Unacknowledged video", "On" if unacked_video else "Off",
-                             b"1" if unacked_video else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_UNACKED_VIDEO_DESCRIPTION if parked else held,
-                             default_value="Off"))
-      patient_tcp = bool(status.get("patient_tcp"))
-      rows.append(FeatureRow(STARPORT_PATIENT_TCP_KEY, "Wait longer for the adapter", "On" if patient_tcp else "Off",
-                             b"1" if patient_tcp else b"0",
-                             ("Off", "On"), available=parked, reason=STARPORT_PATIENT_TCP_DESCRIPTION if parked else held,
-                             default_value="Off"))
-      experiments = bool(status.get("head_unit_experiments"))
-      chosen = set(status.get("head_unit_experiment_rules") or ())
-      rows.append(FeatureRow(STARPORT_EXPERIMENTS_KEY, "Try experimental fixes", "On" if experiments else "Off",
-                             b"1" if experiments else b"0", ("Off", "On"), available=parked,
-                             reason=STARPORT_EXPERIMENTS_DESCRIPTION if parked else held, default_value="Off"))
-      for entry in head_unit_fixes.experimental_entries() if experiments else ():
-        on = entry["id"] in chosen
-        rows.append(FeatureRow(STARPORT_EXPERIMENT_PREFIX + entry["id"], entry["label"], "On" if on else "Off", b"1" if on else b"0",
-                               ("Off", "On"), available=parked, default_value="Off",
-                               reason=f"Experimental. {entry['evidence']} Applies from the next StarPort connection." if parked else held))
-    return tuple(rows) if status is not None else ()
+    if status is None:
+      return ()
+
+    def toggle(key, label, field, description, default="Off"):
+      on = bool(status.get(field))
+      rows.append(FeatureRow(key, label, "On" if on else "Off", b"1" if on else b"0", ("Off", "On"), available=parked,
+                             reason=description if parked else held, default_value=default))
+
+    def heading(key, label):
+      rows.append(FeatureRow(HEADING_PREFIX + key, label, ""))
+
+    fixes = head_unit_fixes.experimental_entries() if status.get("head_unit_experiments") else ()
+    chosen = set(status.get("head_unit_experiment_rules") or ())
+
+    def fix_rows(group):
+      for entry in fixes:
+        if entry["group"] == group:
+          on = entry["id"] in chosen
+          rows.append(FeatureRow(STARPORT_EXPERIMENT_PREFIX + entry["id"], entry["label"], "On" if on else "Off", b"1" if on else b"0",
+                                 ("Off", "On"), available=parked, default_value="Off",
+                                 reason=f"Experimental. {entry['evidence']} Applies from the next StarPort connection." if parked else held))
+
+    toggle(STARPORT_EXPERIMENTS_KEY, "Try experimental fixes", "head_unit_experiments", STARPORT_EXPERIMENTS_DESCRIPTION)
+    toggle(STARPORT_WIFI_KEY, "Stay on Wi-Fi", "dedicated_wifi_interface", STARPORT_WIFI_DESCRIPTION, default="On")
+    for group in ("GM", "Ford"):
+      if any(entry["group"] == group for entry in fixes):
+        heading("starport_experiments_" + group.lower(), group)
+        fix_rows(group)
+    heading("starport_polestar", "Polestar 2")
+    toggle(STARPORT_HEVC_KEY, "Allow H.265 video", "allow_hevc", STARPORT_HEVC_DESCRIPTION)
+    toggle(STARPORT_KEYFRAME_TEST_KEY, "Keyframe-only video test", "keyframe_test", STARPORT_KEYFRAME_TEST_DESCRIPTION)
+    toggle(STARPORT_TALL_HEVC_KEY, "H.265 at 1080x1920", "tall_hevc", STARPORT_TALL_HEVC_DESCRIPTION)
+    toggle(STARPORT_UNACKED_VIDEO_KEY, "Unacknowledged video", "unacked_video", STARPORT_UNACKED_VIDEO_DESCRIPTION)
+    heading("starport_usb", "Wired (USB) cars")
+    toggle(STARPORT_WIRED_HANDSFREE_KEY, "Wired hands-free", "wired_handsfree", STARPORT_WIRED_HANDSFREE_DESCRIPTION)
+    toggle(STARPORT_USB_PHONE_KEY, "Present as a phone over USB", "usb_phone", STARPORT_USB_PHONE_DESCRIPTION)
+    heading("starport_adapter", "Wireless adapters")
+    toggle(STARPORT_PATIENT_TCP_KEY, "Wait longer for the adapter", "patient_tcp", STARPORT_PATIENT_TCP_DESCRIPTION)
+    fix_rows("Adapters")
+    return tuple(rows)
 
   def _driver_monitoring_reset_allowed(self):
     return self.authorized() and not self.params.get_bool("IsDriverViewEnabled")
@@ -109,13 +122,13 @@ class DeviceSettingsOwner:
     row = FeatureRow(KEY, "Use VOACC", ("On" if raw == b"1" else "Off") if valid else "Invalid saved value",
                      raw, ("Off", "On") if valid else (), available=parked and valid,
                      reason=(DESCRIPTION if parked else "Park the vehicle to change this setting.") if valid else
-                            "Invalid saved value", default_value="Off")
+                            "Invalid saved value", default_value="Off", level=SettingLevel.ADVANCED)
     hold_raw, hold_readable = read_saved(self.params, HOLD_KEY, 8)
     hold_valid = hold_readable and hold_raw in (None, b"0", b"1")
     hold_row = FeatureRow(HOLD_KEY, HOLD_LABEL, ("On" if hold_raw == b"1" else "Off") if hold_valid else "Invalid saved value",
                           hold_raw, ("Off", "On") if hold_valid else (), available=parked and hold_valid,
                           reason=(HOLD_DESCRIPTION if parked else "Park the vehicle to change this setting.") if hold_valid else
-                                 "Invalid saved value", default_value="Off")
+                                 "Invalid saved value", default_value="Off", level=SettingLevel.ADVANCED)
     return row, hold_row
 
   def _reset_rows(self):
@@ -135,16 +148,13 @@ class DeviceSettingsOwner:
 
   def snapshot(self, page="starport_options"):
     parked = self.authorized()
-    if page == "driving_options":
-      title, rows = "Longitudinal options", self._driving_rows(parked)
-    elif page == "resets":
-      title, rows = "Device resets", self._reset_rows()
+    if page == "developer":
+      title, rows = "Developer driving options", self._driving_rows(parked) + self._reset_rows()
     elif page == "starport_options":
       title, rows = "StarPort", self._starport_rows(parked)
     else:
       raise ValueError("Unknown device settings page")
     return FeatureSettingsState(page, title, "Changes apply from the next StarPort connection." if page == "starport_options" else
-                                "The device relearns these settings on the next drive." if page == "resets" else
                                 "Changes apply next drive.", rows, parked)
 
   def apply(self, request):
@@ -180,6 +190,10 @@ class DeviceSettingsOwner:
       return self._apply_starport(request, "unacked_video", "set_unacked_video")
     if request.key == STARPORT_PATIENT_TCP_KEY:
       return self._apply_starport(request, "patient_tcp", "set_patient_tcp")
+    if request.key == STARPORT_WIRED_HANDSFREE_KEY:
+      return self._apply_starport(request, "wired_handsfree", "set_wired_handsfree")
+    if request.key == STARPORT_USB_PHONE_KEY:
+      return self._apply_starport(request, "usb_phone", "set_usb_phone")
     if request.key == STARPORT_EXPERIMENTS_KEY:
       return self._apply_starport(request, "head_unit_experiments", "set_head_unit_experiments")
     if request.key.startswith(STARPORT_EXPERIMENT_PREFIX):

@@ -7,7 +7,7 @@ from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.hyundai.canfd_lfa_status import CANFDClusterStatus, CANFDLfaStatus, preserves_stock_lfa
 from opendbc.car.hyundai.hyundaicanfd import CLUSTER_CONTROL_MASK, CanBus, create_lfahda_cluster, hkg_can_fd_checksum
 from opendbc.car.hyundai.interface import CarInterface
-from opendbc.car.hyundai.values import CAR, DBC
+from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags
 
 
 @pytest.fixture
@@ -389,6 +389,10 @@ def test_actual_interface_preserves_body_icons_cadence_and_identical_steering(ca
     _, original = reference.apply(command.as_reader(), clock[0])
     assert [p for p in own if p[0] == 0x12A] == [p for p in original if p[0] == 0x12A]
     messages = [p for p in own if p[0] == 0x1E0]
+    if cp.flags & HyundaiFlags.CCNC:
+      assert not messages
+      assert not any(p[0] in (0x161, 0x162) for p in own)
+      continue
     assert len(messages) == int(tick % 5 == 0)
     if messages:
       original_cluster = next(p for p in original if p[0] == 0x1E0)
@@ -862,3 +866,436 @@ def test_same_batch_ownership_requires_valid_ordered_healthy_predecessor(failure
     owned = source.owns_display_status(tick >= 2, clock[0], healthy=failure != 'host_fault')
   assert owned == (failure == 'none')
   assert not source.owns_display_status(False, clock[0] + 3_000_000_000, healthy=True)
+
+
+@pytest.mark.parametrize('car', (CAR.HYUNDAI_KONA_EV_2ND_GEN, CAR.HYUNDAI_KONA_2ND_GEN, CAR.HYUNDAI_KONA_HEV_2ND_GEN,
+                                CAR.HYUNDAI_SANTA_CRUZ_2025, CAR.HYUNDAI_SONATA_2024,
+                                CAR.HYUNDAI_SONATA_HEV_2024, CAR.HYUNDAI_TUCSON_2025,
+                                CAR.HYUNDAI_TUCSON_HEV_2025, CAR.KIA_K5_2025))
+@pytest.mark.parametrize('alpha', (False, True))
+@pytest.mark.parametrize('failure', ('none', 'host_fault', 'eps_fault', 'camera_fault', 'higher_grade'))
+def test_actual_ccnc_handover_keeps_owned_warning_quiet_and_real_faults_visible(car, alpha, failure, clock):
+  cp = params(car, alpha=alpha)
+  ci = CarInterface(cp)
+  ci.update([])
+  packer = CANPacker(DBC[car][Bus.pt])
+  bus = ci.CC.CAN
+  decoder = CANParser(DBC[car][Bus.pt], [('CCNC_0x161', 0), ('CCNC_0x162', 0)], bus.ECAN)
+  command = structs.CarControl.new_message()
+  fields = ('FAULT_LSS', 'FAULT_HDA', 'FAULT_DAS', 'FAULT_LFA', 'FAULT_DAW')
+  seen = 0
+  for tick in range(100):
+    clock[0] = 40_000_000_000 + tick * 10_000_000
+    command.enabled = command.latActive = 2 <= tick < 30
+    faulted = failure != 'none' and tick >= 40
+    stock = template(packer, bus.CAM, tick % 256, warning=15 if 14 <= tick < 75 else 0,
+                     fault=int(faulted and failure == 'camera_fault'))
+    if faulted and failure == 'higher_grade':
+      data = bytearray(stock[1])
+      data[4], data[5] = (data[4] & 0x3F) | 0x40, data[5] | 1
+      data[:2] = hkg_can_fd_checksum(0x12A, None, data).to_bytes(2, 'little')
+      stock = stock[0], bytes(data), stock[2]
+    frames = [p for p in physical_frames(ci, packer, tick, stock) if not (p[0] == 0xEA and p[2] == bus.ECAN)]
+    frames.append(packer.make_can_msg('MDPS', bus.ECAN, {'COUNTER': tick % 256,
+                  'MDPS_LkaToiActvSta': int(4 <= tick < 32), 'MDPS_LkaFailSta': int(faulted and failure == 'eps_fault')}))
+    if tick % 5 == 0:
+      faults = dict.fromkeys(fields, int(14 <= tick < 80))
+      frames.extend([packer.make_can_msg('CCNC_0x161', bus.CAM, {'COUNTER': tick // 5 % 256}),
+                     packer.make_can_msg('CCNC_0x162', bus.CAM, {'COUNTER': tick // 5 % 256, 'FAULT_FSS': 2, **faults})])
+    state = ci.update([(clock[0], frames)])
+    assert state.canValid
+    if faulted and failure == 'host_fault':
+      ci.CS.out.accFaulted = True
+    _, packets = ci.apply(command.as_reader(), clock[0])
+    display = [p for p in packets if p[0] in (0x161, 0x162)]
+    if not display:
+      continue
+    seen += 1
+    decoder.update([(clock[0], display)])
+    for field in fields:
+      assert decoder.vl['CCNC_0x162'][field] == int(faulted and 14 <= tick < 80), (tick, failure, field)
+    assert decoder.vl['CCNC_0x162']['FAULT_FSS'] == 2
+    assert decoder.vl['CCNC_0x161']['LFA_ICON'] == (2 if command.latActive else 0)
+    assert decoder.vl['CCNC_0x161']['CENTERLINE'] == int(command.latActive)
+  assert seen == 19
+
+
+@pytest.mark.parametrize('failure', ('expired', 'backward', 'negative', 'host_fault', 'eps_fault', 'stale_eps', 'stale_camera', 'stale_camera_qualified',
+                                    'camera_crc', 'camera_fault', 'higher_grade', 'unqualified_warning'))
+def test_ccnc_normal_camera_handover_requires_current_health_and_expires(failure, clock):
+  packer = CANPacker(DBC[CAR.HYUNDAI_KONA_2ND_GEN][Bus.pt])
+  source = CANFDLfaStatus(2)
+  for tick in range(16):
+    clock[0] = 50_000_000_000 + tick * 10_000_000
+    camera = template(packer, 2, tick, warning=15 if tick >= 14 else 0)
+    eps = packer.make_can_msg('MDPS', 0, {'COUNTER': tick, 'MDPS_LkaToiActvSta': int(tick >= 4)})
+    source.update([(clock[0], [eps, camera])])
+    owned = source.owns_display_status(tick >= 2, clock[0], healthy=True)
+    assert source.owns_ccnc_fault_status(clock[0], display_sample_ns=clock[0], healthy=True, qualified_warning=owned) == owned
+  assert owned
+  final_owned_ns = clock[0]
+  for tick in range(16, 23):
+    clock[0] += 10_000_000
+    warning = 15 if failure == 'unqualified_warning' else 0
+    camera = template(packer, 2, tick, warning=warning, fault=int(failure == 'camera_fault'))
+    if failure in ('camera_crc', 'higher_grade'):
+      data = bytearray(camera[1])
+      if failure == 'camera_crc':
+        data[0] ^= 1
+      else:
+        data[4], data[5] = (data[4] & 0x3F) | 0x40, data[5] | 1
+        data[:2] = hkg_can_fd_checksum(0x12A, None, data).to_bytes(2, 'little')
+      camera = camera[0], bytes(data), camera[2]
+    eps = packer.make_can_msg('MDPS', 0, {'COUNTER': tick, 'MDPS_LkaFailSta': int(failure == 'eps_fault')})
+    frames = [] if failure == 'stale_eps' else [eps]
+    if failure not in ('stale_camera', 'stale_camera_qualified'):
+      frames.append(camera)
+    source.update([(clock[0], frames)])
+    now = final_owned_ns - 1 if failure == 'backward' else -1 if failure == 'negative' else clock[0]
+    held = source.owns_ccnc_fault_status(now, display_sample_ns=clock[0], healthy=failure != 'host_fault',
+                                         qualified_warning=failure == 'stale_camera_qualified')
+    if failure == 'expired':
+      assert held == (clock[0] - final_owned_ns <= 50_000_000)
+    elif failure in ('stale_eps', 'stale_camera', 'stale_camera_qualified') and tick < 21:
+      continue
+    else:
+      assert not held
+  for tick in range(23, 27):
+    clock[0] += 10_000_000
+    camera = template(packer, 2, tick)
+    eps = packer.make_can_msg('MDPS', 0, {'COUNTER': tick})
+    source.update([(clock[0], [eps, camera])])
+    assert not source.owns_ccnc_fault_status(clock[0], display_sample_ns=clock[0], healthy=True, qualified_warning=False)
+
+
+def test_ccnc_handover_uses_fresh_display_sample_time(clock):
+  packer = CANPacker(DBC[CAR.HYUNDAI_KONA_2ND_GEN][Bus.pt])
+  source = CANFDLfaStatus(2)
+  for tick in range(21):
+    clock[0] = 51_000_000_000 + tick * 10_000_000
+    camera = template(packer, 2, tick, warning=15 if 14 <= tick < 16 else 0)
+    eps = packer.make_can_msg('MDPS', 0, {'COUNTER': tick, 'MDPS_LkaToiActvSta': int(tick >= 4)})
+    source.update([(clock[0], [eps, camera])])
+    owned = source.owns_display_status(tick >= 2, clock[0], healthy=True)
+    if owned:
+      assert source.owns_ccnc_fault_status(clock[0], display_sample_ns=clock[0], healthy=True, qualified_warning=True)
+
+  assert not owned
+  now = clock[0] + 1_000_000
+  assert source.owns_ccnc_fault_status(now, display_sample_ns=clock[0] - 40_000_000, healthy=True)
+  assert not source.owns_ccnc_fault_status(now, display_sample_ns=clock[0] - 50_000_000, healthy=True)
+  assert not source.owns_ccnc_fault_status(now, display_sample_ns=source.ccnc_last_owned_ns - 1, healthy=True)
+  assert not source.owns_ccnc_fault_status(now, display_sample_ns=now, healthy=True)
+  assert not source.owns_ccnc_fault_status(now, display_sample_ns=now + 1, healthy=True)
+  assert not source.owns_ccnc_fault_status(now, display_sample_ns=clock[0] - 40_000_000, healthy=False)
+
+
+@pytest.mark.parametrize('fault', range(1, 8))
+@pytest.mark.parametrize('owned', (False, True))
+def test_ccnc_fault_handover_preserves_obstruction_and_unknown_codes(fault, owned):
+  from opendbc.car.hyundai.hyundaicanfd import create_ccnc
+  cp = params(CAR.HYUNDAI_KONA_2ND_GEN)
+  bus = CanBus(cp)
+  packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
+  fields = ('FAULT_LSS', 'FAULT_HDA', 'FAULT_DAS', 'FAULT_LFA', 'FAULT_DAW')
+  original = dict.fromkeys(fields, fault)
+  original.update({'COUNTER': 173, 'FAULT_FCA': 1, 'FAULT_FSS': 2, 'FAULT_ESS': 1, 'FAULT_SCC': 3})
+  messages = create_ccnc(packer, bus, False, False, None, False, False, {'COUNTER': 172}, original.copy(),
+                         None, True, None, False, False, owned_lfa_status=owned)
+  decoder = CANParser(DBC[cp.carFingerprint][Bus.pt], [('CCNC_0x161', 0), ('CCNC_0x162', 0)], bus.ECAN)
+  decoder.update([(1_000_000_000, messages)])
+  for field in fields:
+    assert decoder.vl['CCNC_0x162'][field] == (0 if owned and fault == 1 else fault)
+  for field in ('COUNTER', 'FAULT_FCA', 'FAULT_FSS', 'FAULT_ESS', 'FAULT_SCC'):
+    assert decoder.vl['CCNC_0x162'][field] == original[field]
+  assert decoder.vl['CCNC_0x161']['LFA_ICON'] == decoder.vl['CCNC_0x161']['CENTERLINE'] == 0
+
+
+@pytest.mark.parametrize('alpha', (False, True))
+@pytest.mark.parametrize('vehicle,case,owned', [
+  (CAR.KIA_SPORTAGE_5TH_GEN, 'recorded', True),
+  (CAR.KIA_SPORTAGE_5TH_GEN, 'late', False),
+  (CAR.KIA_SPORTAGE_5TH_GEN, 'idle', False),
+  (CAR.KIA_SPORTAGE_5TH_GEN, 'eps_fault', False),
+  (CAR.KIA_SPORTAGE_5TH_GEN, 'camera_fault', False),
+  (CAR.KIA_NIRO_EV_2ND_GEN, 'recorded', False),
+])
+def test_sportage_display_ownership_accepts_one_camera_frame_of_timing_skew(vehicle, case, owned, alpha, clock):
+  cp = params(vehicle, alpha=alpha, alternate=True)
+  ci = CarInterface(cp)
+  ci.update([])
+  packer = CANPacker(DBC[vehicle][Bus.pt])
+  bus = ci.CC.CAN
+  command = structs.CarControl.new_message()
+  observed = {}
+  for tick in range(28):
+    clock[0] = 30_000_000_000 + tick * 10_000_000 + (310_000 if tick >= 19 else 0)
+    command.enabled = command.latActive = tick >= 2 and case != 'idle'
+    warning = tick >= (21 if case == 'late' else 19)
+    stock = template(packer, bus.CAM, tick, warning=15 if warning else 0, fault=int(warning and case == 'camera_fault'))
+    frames = [frame for frame in physical_frames(ci, packer, tick, stock) if frame[0] != 0xEA]
+    frames.append(packer.make_can_msg('MDPS', bus.ECAN, {'COUNTER': tick,
+      'MDPS_LkaToiActvSta': int(tick >= 4 and case != 'idle'), 'MDPS_LkaFailSta': int(warning and case == 'eps_fault')}))
+    if tick % 5 == 0:
+      frame = packer.make_can_msg('LFAHDA_CLUSTER', bus.CAM, {'COUNTER': tick // 5, 'NEW_SIGNAL_1': 3 if warning else 0})
+      frames.append(frame)
+    assert ci.update([(clock[0], frames)]).canValid
+    _, packets = ci.apply(command.as_reader(), clock[0])
+    if tick >= 25:
+      observed.update((address, body) for address, body, src in packets if src == bus.ECAN and address in (0x12A, 0x1E0))
+  assert observed[0x12A][7] >> 4 == (0 if owned else 15)
+  assert observed[0x12A][6] >> 6 == int(case == 'camera_fault')
+  assert observed[0x1E0][4] & 7 == (0 if owned else 3)
+
+
+@pytest.mark.parametrize('alpha', (False, True))
+@pytest.mark.parametrize('case', ('recorded', 'late', 'no_release', 'nonzero_release', 'eps_fault', 'camera_fault', 'crc_gap'))
+def test_sportage_recovers_display_after_camera_yields_steering(alpha, case, clock):
+  cp = params(CAR.KIA_SPORTAGE_5TH_GEN, alpha=alpha, alternate=True)
+  ci = CarInterface(cp)
+  ci.update([])
+  packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
+  bus = ci.CC.CAN
+  command = structs.CarControl.new_message()
+  output = {}
+  for tick in range(41):
+    clock[0] = 40_000_000_000 + tick * 10_000_000
+    command.latActive = tick >= 2
+    warning = tick >= 18
+    release = 23 if case not in ('late', 'no_release') else 37 if case == 'late' else 42
+    factory_request = 16 <= tick < release
+    factory_torque = 4 if factory_request or (tick >= release and case == 'nonzero_release') else 0
+    stock = packer.make_can_msg('LFA', bus.CAM, {
+      'COUNTER': tick, 'LKA_SysIndReq': 4 if warning else 1, 'LKA_SysWrn': 15 if warning else 0,
+      'ActToiSta': int(factory_request), 'StrTqReqVal': factory_torque, 'ToiFltSta': int(warning and case == 'camera_fault'),
+    })
+    if case == 'crc_gap' and tick == 20:
+      bad = bytes([stock[1][0] ^ 1]) + stock[1][1:]
+      stock = stock[0], bad, stock[2]
+    frames = [frame for frame in physical_frames(ci, packer, tick, stock) if frame[0] != 0xEA]
+    frames.append(packer.make_can_msg('MDPS', bus.ECAN, {'COUNTER': tick, 'MDPS_LkaToiActvSta': int(tick >= 4),
+                                                        'MDPS_LkaFailSta': int(warning and case == 'eps_fault')}))
+    if tick % 5 == 0:
+      frames.append(packer.make_can_msg('LFAHDA_CLUSTER', bus.CAM, {'COUNTER': tick // 5, 'NEW_SIGNAL_1': 3 if warning else 0}))
+    assert ci.update([(clock[0], frames)]).canValid
+    _, packets = ci.apply(command.as_reader(), clock[0])
+    for addr, data, src in packets:
+      if src != bus.ECAN:
+        continue
+      if addr == 0x12A:
+        assert data[6] >> 4 & 3 == int(command.latActive)
+        if warning and tick < release:
+          assert data[7] >> 4 == 15
+      if addr in (0x12A, 0x1E0):
+        output[addr] = data
+  expected = case == 'recorded'
+  assert output[0x12A][7] >> 4 == (0 if expected else 15)
+  assert output[0x1E0][4] & 7 == (0 if expected else 3)
+
+
+@pytest.mark.parametrize('popup', (3, 5, 6, 7))
+@pytest.mark.parametrize('case', ('recorded', 'stock', 'eps_failure', 'camera_failure', 'unknown_warning', 'stale_camera'))
+def test_sportage_legacy_lane_display_is_scoped_and_fault_aware(popup, case, clock):
+  cp = params(CAR.KIA_SPORTAGE_5TH_GEN, alpha=case != 'stock', alternate=True)
+  cp.safetyConfigs[0].safetyParam = 0x828 if case == 'stock' else 0x82C
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  ci.update([])
+  packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
+  bus = ci.CC.CAN
+  command = structs.CarControl.new_message()
+  output = {}
+  for tick in range(16):
+    clock[0] = 40_000_000_000 + tick * 10_000_000
+    warning = 9 if case == 'unknown_warning' else 15
+    stock = packer.make_can_msg('LFA', bus.CAM, {
+      'COUNTER': tick, 'LKA_SysIndReq': 4, 'LKA_SysWrn': warning, 'ActToiSta': 1, 'StrTqReqVal': 17,
+      'ToiFltSta': int(case == 'camera_failure'),
+    })
+    frames = [frame for frame in physical_frames(ci, packer, tick, stock) if frame[0] != 0xEA]
+    if case == 'stale_camera' and tick > 3:
+      frames = [frame for frame in frames if frame[0] != 0x12A]
+    frames.append(packer.make_can_msg('MDPS', bus.ECAN, {'COUNTER': tick, 'MDPS_LkaFailSta': int(case == 'eps_failure')}))
+    if tick % 5 == 0:
+      frames.append(packer.make_can_msg('LFAHDA_CLUSTER', bus.CAM, {'COUNTER': tick // 5, 'NEW_SIGNAL_1': popup}))
+    assert ci.update([(clock[0], frames)]).canValid
+    _, packets = ci.apply(command.as_reader(), clock[0])
+    output.update((addr, data) for addr, data, src in packets if src == bus.ECAN and addr in (0x12A, 0x1E0))
+  assert output[0x12A][7] >> 4 == (0 if case == 'recorded' else warning)
+  assert output[0x12A][6] >> 6 == int(case == 'camera_failure')
+  assert (int.from_bytes(output[0x12A], 'little') >> 41) & 0xFFF == 1024
+  assert output[0x1E0][4] & 7 == (0 if case == 'recorded' and popup != 7 else popup)
+
+
+@pytest.mark.parametrize('alpha', (False, True))
+@pytest.mark.parametrize('release', ('camera', 'eps'))
+@pytest.mark.parametrize('fault', ('none', 'late', 'camera', 'eps', 'host', 'crc'))
+def test_sportage_hybrid_warning_requires_a_healthy_handoff(clock, release, fault, alpha):
+  from opendbc.car.hyundai.hyundaicanfd import create_steering_messages
+  from openpilot.starpilot.vehicle_startup import VehicleStartupOwner
+
+  cp = params(CAR.KIA_SPORTAGE_5TH_GEN, alpha=alpha, alternate=True)
+  cp.flags = 0x240a
+  cp.alternativeExperience = 0
+  cp.safetyConfigs[0].safetyParam = 0x82E if alpha else 0x82A
+  ci = CarInterface(cp)
+  source = ci.CS.stock_lfa_status
+  assert source.sportage_hybrid_handoff == (not alpha)
+  ci.CP.alternativeExperience = 32 if alpha else 0
+  VehicleStartupOwner().finalize_aol_configuration(ci)
+  assert source.sportage_hybrid_handoff
+  packer = CANPacker(DBC[cp.carFingerprint][Bus.pt])
+  bus = ci.CC.CAN
+
+  def observe(i, camera, eps, active, warning=0):
+    clock[0] += 10_000_000
+    cam = packer.make_can_msg('LFA', bus.CAM, {'COUNTER': i, 'ActToiSta': camera, 'StrTqReqVal': 0,
+                              'LKA_SysIndReq': 4 if warning else 1, 'LKA_SysWrn': warning,
+                              'ToiFltSta': 1 if warning and fault == 'camera' else 0})
+    mdps = packer.make_can_msg('MDPS', bus.ECAN, {'COUNTER': i, 'MDPS_LkaToiActvSta': eps,
+                               'MDPS_LkaFailSta': 1 if warning and fault == 'eps' else 0})
+    if warning and fault == 'crc':
+      cam = (cam[0], bytes([cam[1][0] ^ 1]) + cam[1][1:], cam[2])
+    source.update([(clock[0], [mdps, cam])])
+    return source.owns_display_status(active, clock[0] + 12_000_000, healthy=not (warning and fault == 'host'))
+
+  assert not observe(0, 1, 1, True)
+  assert not observe(1, 1, 1, True)
+  camera, eps = (0, 1) if release == 'camera' else (1, 0)
+  active = bool(eps)
+  end = 21 if fault == 'late' else 17
+  for i in range(2, end):
+    assert not observe(i, camera, eps, active)
+  owned = observe(end, camera, eps, active, warning=15)
+  assert owned == (fault == 'none')
+  if owned:
+    _, steering, _ = create_steering_messages(packer, cp, bus, active, active, 12 if active else 0,
+                                              stock_lfa=source.current(clock[0]), stock_lfa_owned_status=owned)[0]
+    assert steering[7] >> 4 == 0 and steering[6] >> 4 & 3 == active
+    assert source.owns_disengage_popup(active, clock[0], healthy=True, qualified_warning=owned)
+    assert observe(end + 1, 0, eps, active, warning=15)
+    clock[0] += 51_000_000
+    assert not source.owns_display_status(active, clock[0], healthy=True)
+
+
+@pytest.mark.parametrize('new_sample', (False, True))
+def test_sportage_filters_only_the_same_popup_during_camera_recovery(clock, new_sample):
+  from types import SimpleNamespace
+
+  packer = CANPacker(DBC[CAR.KIA_SPORTAGE_5TH_GEN][Bus.pt])
+  source = CANFDLfaStatus(2, sportage_hybrid_handoff=True)
+  sample = SimpleNamespace(observed_ns=clock[0], current=lambda _: bytes([0, 0, 0, 0, 3]) + bytes(11))
+  source.eps_healthy = True
+  source.camera_integrity = True
+  source.eps_observed_ns = source.observed_ns = clock[0]
+  source.body = template(packer, 2, 1, warning=15)[1]
+  source.sportage_fault_ns = clock[0]
+  assert source.owns_disengage_popup(False, clock[0], healthy=True, qualified_warning=True, cluster_source=sample)
+
+  clock[0] += 10_000_000
+  source.body = template(packer, 2, 2)[1]
+  source.eps_observed_ns = source.observed_ns = clock[0]
+  source.sportage_fault_ns = 0
+  if new_sample:
+    sample.observed_ns = clock[0]
+  assert source.owns_disengage_popup(False, clock[0], healthy=True, cluster_source=sample) == (not new_sample)
+
+
+@pytest.mark.parametrize('delta,counter,payload,eps_active,healthy,owned', (
+  (50, 0x62, b'\x07\x03', False, True, True),
+  (50, 0x63, b'\x07\x03', False, True, False),
+  (50, 0x62, b'\x02\x03', False, True, False),
+  (50, 0x62, b'\x07\x05', False, True, False),
+  (50, 0x62, b'\x07\x03', True, True, False),
+  (50, 0x62, b'\x07\x03', False, False, False),
+  (90, 0x62, b'\x07\x03', False, True, False),
+))
+def test_sportage_recovery_owns_one_contiguous_identical_popup(clock, delta, counter, payload, eps_active, healthy, owned):
+  from types import SimpleNamespace
+
+  packer = CANPacker(DBC[CAR.KIA_SPORTAGE_5TH_GEN][Bus.pt])
+  source = CANFDLfaStatus(2, sportage_hybrid_handoff=True)
+  source.eps_healthy = source.camera_integrity = True
+  source.eps_observed_ns = source.observed_ns = clock[0]
+  source.body = template(packer, 2, 1, warning=15)[1]
+  source.sportage_fault_ns = clock[0]
+  sample = SimpleNamespace(observed_ns=clock[0], body=b'\x00\x00\x61\x07\x03' + bytes(11))
+  sample.current = lambda _: sample.body
+  assert source.owns_disengage_popup(False, clock[0], healthy=True, qualified_warning=True, cluster_source=sample)
+
+  clock[0] += delta * 1_000_000
+  sample.observed_ns = clock[0]
+  sample.body = bytes((0, 0, counter)) + payload + bytes(11)
+  source.eps_active = eps_active
+  source.body = template(packer, 2, 2)[1]
+  source.eps_observed_ns = source.observed_ns = clock[0]
+  source.sportage_fault_ns = 0
+  assert source.owns_disengage_popup(False, clock[0], healthy=healthy, cluster_source=sample) == owned
+  if owned:
+    clock[0] += 50_000_000
+    sample.observed_ns = clock[0]
+    sample.body = b'\x00\x00\x63\x07\x03' + bytes(11)
+    source.eps_observed_ns = source.observed_ns = clock[0]
+    assert not source.owns_disengage_popup(False, clock[0], healthy=True, cluster_source=sample)
+
+
+@pytest.mark.parametrize('case', ('repeat', 'no_prior_ownership', 'late_request', 'new_warning', 'eps_fault', 'bad_crc'))
+def test_sportage_standby_retry_requires_a_recent_identical_owned_warning(clock, case):
+  source = CANFDLfaStatus(2, eps_response_margin_ns=10_000_000, track_camera_release=True, sportage_hybrid_handoff=True)
+  packer = CANPacker(DBC[CAR.KIA_SPORTAGE_5TH_GEN][Bus.pt])
+  counter = 0
+
+  def observe(active, eps, request=0, warning=0, *, mode=0, eps_failed=False, bad_crc=False):
+    nonlocal counter
+    clock[0] += 10_000_000
+    counter += 1
+    addr, data, bus = packer.make_can_msg('LFA', 2, {
+      'COUNTER': counter, 'ActToiSta': request, 'StrTqReqVal': 0,
+      'LKA_SysIndReq': 4 if warning else 1, 'LKA_SysWrn': warning, 'LKA_UsmMod': mode,
+    })
+    if bad_crc:
+      data = bytes([data[0] ^ 1]) + data[1:]
+    mdps = packer.make_can_msg('MDPS', 0, {
+      'COUNTER': counter, 'MDPS_LkaToiActvSta': int(eps), 'MDPS_LkaFailSta': int(eps_failed),
+    })
+    source.update([(clock[0], [mdps, (addr, data, bus)])])
+    return source.owns_display_status(active, clock[0], healthy=True)
+
+  if case != 'no_prior_ownership':
+    assert not observe(True, False)
+    assert not observe(True, True)
+    assert observe(True, True, warning=15)
+    assert observe(False, False, warning=15)
+    assert not observe(False, False)
+  else:
+    assert not observe(False, False)
+
+  for _ in range(16 if case == 'late_request' else 7):
+    assert not observe(False, False)
+  for _ in range(13):
+    assert not observe(False, False, request=1)
+  owned = observe(False, False, request=1, warning=15, mode=int(case == 'new_warning'),
+                  eps_failed=case == 'eps_fault', bad_crc=case == 'bad_crc')
+  assert owned == (case == 'repeat')
+  if owned:
+    assert observe(False, False, warning=15)
+    assert not observe(False, False, warning=15, mode=1)
+
+
+@pytest.mark.parametrize('panda_type,faults,expected', [('cuatro', [], 0x182E), ('redPanda', [], 0x82E), ('cuatro', ['fault'], 0x82E)])
+def test_sportage_standby_profile_keeps_display_and_native_authority(panda_type, faults, expected):
+  from types import SimpleNamespace
+  from openpilot.starpilot.car.hyundai.aol import configure_sportage_standby, policy_for
+  from openpilot.starpilot.vehicle_startup import VehicleStartupOwner
+
+  cp = params(CAR.KIA_SPORTAGE_5TH_GEN, alpha=True, alternate=True)
+  cp.flags = 0x240a
+  cp.alternativeExperience = 32
+  cp.safetyConfigs[0].safetyParam = 0x82E
+  ci = CarInterface(cp)
+  panda = SimpleNamespace(pandaType=panda_type, faults=faults, ignitionCan=True, ignitionLine=False, controlsAllowed=False)
+  configure_sportage_standby(ci.CP, [panda])
+  assert ci.CP.safetyConfigs[0].safetyParam == expected
+  assert policy_for(ci.CP).full_axis_runtime_required
+  VehicleStartupOwner().finalize_aol_configuration(ci)
+  assert ci.CS.stock_lfa_status.sportage_hybrid_handoff

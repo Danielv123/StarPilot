@@ -221,3 +221,142 @@ class TestHyundaiBlendedStock(unittest.TestCase):
       self.safety.safety_rx_hook(common.make_msg(0, 0x50, 16))
       self.assertTrue(self.safety.get_relay_malfunction())
     self.safety.set_alternative_experience(0)
+
+  def _start_hda2_aol(self):
+    self.safety.init_tests()
+    self.safety.set_alternative_experience(32)
+    self.assertEqual(self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0x2010), 0)
+    self.safety.set_aol_test_heartbeat(True)
+    self.steer_counter = 0
+    self.bus = 1
+    self._refresh_hda2_aol_rx(1_000_000)
+    self.safety.aol_set_host_request(1)
+
+  def _refresh_hda2_aol_rx(self, now):
+    self.safety.set_timer(now)
+    for status in self.safety.rx_status:
+      status.msg_seen = status.valid_checksum = status.valid_quality_flag = True
+      status.last_timestamp = now
+
+  def test_hda1_stock_reengagement_brake_requires_owned_steering_and_main(self):
+    for stop in ('inactive', 'no_main', 'main_off', 'cancel', 'lease', 'relay', 'heartbeat', 'withdraw', 'stale_main'):
+      with self.subTest(stop=stop):
+        self.safety.init_tests()
+        self.safety.set_alternative_experience(32)
+        self.assertEqual(self.safety.set_safety_hooks(CarParams.SafetyModel.hyundai, 0x2000), 0)
+        self.safety.set_aol_test_heartbeat(True)
+        self._refresh_hda2_aol_rx(1_000_000)
+
+        def rx(addr, data):
+          self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, addr, dat=bytes.fromhex(data))))
+
+        rx(0x4F1, '04000000')
+        rx(0x4F1, '01000010')
+        rx(0x421, '0000001000000000' if stop == 'no_main' else '0000001800000000')
+        self.safety.aol_set_host_request(1)
+        self.assertTrue(self.safety.get_controls_allowed())
+        if stop != 'inactive':
+          self.assertTrue(self.safety.safety_tx_hook(common.make_msg(0, 0x340, dat=bytes.fromhex('4400020c00000000'))))
+        self._refresh_hda2_aol_rx(1_010_000)
+        rx(0x394, '036c000003449798')
+        self.assertFalse(self.safety.get_controls_allowed())
+        if stop in ('inactive', 'no_main'):
+          self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+          continue
+        rx(0x421, '0010000800000000')
+        self.assertEqual(self.safety.aol_get_permission_mask(), 1)
+        if stop == 'main_off':
+          rx(0x421, '0020000000000000')
+        elif stop == 'cancel':
+          rx(0x4F1, '04000020')
+        elif stop == 'relay':
+          self.safety.set_relay_malfunction(True)
+        elif stop == 'heartbeat':
+          self.safety.set_aol_test_heartbeat(False)
+        elif stop == 'withdraw':
+          self.safety.aol_set_host_request(0)
+          self.safety.aol_set_host_request(1)
+        else:
+          self._refresh_hda2_aol_rx(1_110_001 if stop == "stale_main" else 1_310_001)
+          if stop == 'stale_main':
+            self.safety.aol_set_host_request(1)
+          else:
+            rx(0x421, '0020000800000000')
+        self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+    self.safety.set_alternative_experience(0)
+
+  def test_hda2_brake_retains_aol_only_after_accepted_steering(self):
+    for steering_before_brake in (False, True):
+      self._start_hda2_aol()
+      self.assertTrue(self.safety.safety_rx_hook(common.make_msg(1, 0x4F1, dat=bytes([1, 0, 0, 0]))))
+      self.assertTrue(self.safety.safety_rx_hook(self.scc(0, True)))
+      self.assertTrue(self.safety.get_controls_allowed())
+      if steering_before_brake:
+        self.assertTrue(self.safety.safety_tx_hook(self.steer(3)))
+      self._refresh_hda2_aol_rx(1_010_000)
+      brake = common.make_msg(1, 0x394, dat=bytes.fromhex('036c000003449798'))
+      self.assertTrue(self.safety.safety_rx_hook(brake))
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertEqual(bool(self.safety.safety_tx_hook(self.steer(3))), steering_before_brake)
+      self.safety.aol_set_host_request(0)
+      self.safety.aol_set_host_request(1)
+      self.assertFalse(self.safety.safety_tx_hook(self.steer(3)))
+
+  def test_hda2_idle_blocks_duplicate_only_while_host_steering_is_fresh(self):
+    self._start_hda2_aol()
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.assertTrue(self.safety.safety_tx_hook(self.steer(0, False)))
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), -1)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x421), 0)
+    self._refresh_hda2_aol_rx(1_500_000)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), 0)
+    self.safety.set_relay_malfunction(True)
+    self.assertEqual(self.safety.safety_fwd_hook(2, 0x50), -1)
+
+  def test_hda2_stock_engagement_retains_lateral_only_through_cancel_and_brake(self):
+    for disarm in ('main', 'main_and_cancel', 'lease', 'relay', 'native_rx'):
+      with self.subTest(disarm=disarm):
+        self._start_hda2_aol()
+        self.safety.aol_set_host_request(3)
+        self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+        def button(value):
+          return common.make_msg(1, 0x4F1, dat=bytes([value, 0, 0, 0]))
+
+        def scc(counter, main, active):
+          dat = bytearray(8)
+          dat[1], dat[3] = counter << 4, (int(main) << 3) | (int(active) << 4)
+          return common.make_msg(1, 0x421, dat=bytes(dat))
+
+        self.assertTrue(self.safety.safety_rx_hook(button(4)))
+        self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+        self.assertTrue(self.safety.safety_rx_hook(button(2)))
+        self.assertTrue(self.safety.safety_rx_hook(scc(0, True, True)))
+        self.safety.aol_set_host_request(3)
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertEqual(self.safety.aol_get_permission_mask(), 1)
+        self.assertTrue(self.safety.safety_tx_hook(self.steer(3)))
+
+        self._refresh_hda2_aol_rx(1_010_000)
+        self.assertTrue(self.safety.safety_rx_hook(button(4)))
+        self.assertTrue(self.safety.safety_rx_hook(scc(1, True, False)))
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertEqual(self.safety.aol_get_permission_mask(), 1)
+        self.assertTrue(self.safety.safety_tx_hook(self.steer(3)))
+        self.assertFalse(self.safety.safety_tx_hook(common.make_msg(1, 0x421)))
+        brake = common.make_msg(1, 0x394, dat=bytes.fromhex('036c000003449798'))
+        self.assertTrue(self.safety.safety_rx_hook(brake))
+        self.assertEqual(self.safety.aol_get_permission_mask(), 1)
+
+        if disarm == 'main':
+          self.assertTrue(self.safety.safety_rx_hook(scc(2, False, False)))
+        elif disarm == 'main_and_cancel':
+          self.assertTrue(self.safety.safety_rx_hook(button(12)))
+        elif disarm == 'lease':
+          self._refresh_hda2_aol_rx(1_400_000)
+        elif disarm == 'relay':
+          self.safety.set_relay_malfunction(True)
+        else:
+          self.safety.set_timer(2_000_000)
+          self.safety.safety_tick()
+        self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+        self.assertFalse(self.safety.safety_tx_hook(self.steer(3)))

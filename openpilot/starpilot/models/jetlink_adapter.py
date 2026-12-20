@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import functools
 import os
+from pathlib import Path
 import time
 
 API = 4  # the jetlink.openpilot API this adapter is written to
-UNSUPPORTED = "Jetlink requires a comma 3X or comma 4"
+UNSUPPORTED = "Jetlink requires a comma 3, comma 3X or comma 4"
 # AOL steers on its own axes, and a paused AOL is still armed: only its intent says so
 AOL_SERVICES = ("aolIntentWire", "aolAxisState")
 AOL_AXES = ("desiredLateral", "desiredLongitudinal", "lateralActive", "longitudinalActive")
@@ -25,7 +26,7 @@ def supported_device(device_type=None) -> bool:
   if device_type is None:
     from openpilot.common.hardware import HARDWARE
     device_type = HARDWARE.get_device_type()
-  return device_type in ("tizi", "mici")
+  return device_type in ("tici", "tizi", "mici")
 
 
 def aol_in_control(intent, alive, axes, waiting=False) -> bool:
@@ -47,6 +48,18 @@ def aol_in_control(intent, alive, axes, waiting=False) -> bool:
 
 
 @functools.cache
+def drop_comma_copy(root, sha256) -> bool:
+  """Delete the comma's downloaded ONNX for this model, if it has one."""
+  from openpilot.starpilot.models.jetlink_catalog import SHA
+  if not isinstance(sha256, str) or not SHA.fullmatch(sha256):
+    return False
+  path = Path(root) / "jetlink" / f"{sha256[:16]}.onnx"
+  if path.is_symlink() or not path.is_file():
+    return False
+  path.unlink()
+  return True
+
+
 def _adapter_class():
   from jetlink.openpilot.interface import Keys
   from jetlink.openpilot.stock import Stock
@@ -64,6 +77,15 @@ def _adapter_class():
     def model_root(self):
       from openpilot.starpilot.models.manager import ROOT
       return ROOT
+
+    def put(self, key, value, *, block=False):
+      super().put(key, value, block=block)
+      # the Jetson has built this model's engine, so the comma's copy of its ONNX is no longer needed
+      if key == self.KEYS.spec and isinstance(value, dict) and value.get("ready") is True:
+        try:
+          drop_comma_copy(self.model_root(), value.get("sha256"))
+        except OSError:
+          self.log.exception("jetlink: could not remove the comma's copy of the built model")
 
     def engaged(self, sm) -> bool:
       # openpilot, or aol_in_control(); Stock.in_control() answers True if this raises. AOL's reader is built and
@@ -99,16 +121,19 @@ def _adapter_class():
       return warp
 
     def small_reset(self, small):
-      # CatalogModelState's history zeroed in place: GPU queues, numpy inputs (prev_feat, packed inputs) and
-      # the desire edge. Never _reset_state(), which makes tensors the run JIT was not captured with
+      # Clear history in place so the captured model keeps the same GPU buffers.
+      from openpilot.starpilot.models.chronos import ChronosModelState
       from openpilot.starpilot.models.runner import CatalogModelState
       if not isinstance(small, CatalogModelState):
         return None
       from tinygrad import Device
       import numpy as np
 
-      queues = [q for name, q in small.input_queues.items() if q.device != "NPY" and name not in FRAME_INPUTS]
-      buffers = [q.uop.base.buffer for q in queues]
+      chronos = isinstance(small, ChronosModelState)
+      if chronos:
+        buffers = [tensor._buffer() for tensor in small.state.values()]
+      else:
+        buffers = [q.uop.base.buffer for name, q in small.input_queues.items() if q.device != "NPY" and name not in FRAME_INPUTS]
       views = []
       for buffer in buffers:
         if not buffer.is_allocated() or not hasattr(buffer.get_storage().host, "mv"):
@@ -117,7 +142,7 @@ def _adapter_class():
         if view.readonly or view.nbytes != buffer.nbytes:
           raise ValueError("Small model history mapping is not writable or complete")
         views.append(np.frombuffer(view, dtype=np.uint8))
-      devices = tuple(Device[name] for name in dict.fromkeys(q.device for q in queues))
+      devices = tuple(Device[name] for name in dict.fromkeys(buffer.device for buffer in buffers))
       arrays = tuple(small.npy.values())
 
       def reset():
@@ -128,6 +153,8 @@ def _adapter_class():
         for view in views:
           view.fill(0)
         small.prev_desire.fill(0)
+        if chronos:
+          small.turn_frames = 0
         for array in arrays:
           array.fill(0)
 

@@ -15,7 +15,7 @@ from openpilot.starpilot.controllers.tests.test_native_wheel_callbacks import (
   personality_session as personality_session,
 )
 from openpilot.starpilot.controllers.tests.test_wheel_actions import Publisher, DRIVE
-from openpilot.starpilot.controllers.wheel_actions import WheelPublisher
+from openpilot.starpilot.controllers.wheel_actions import SCREEN_OFF_ACTION, WheelPublisher
 from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice
 from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert
 from openpilot.starpilot.ui.presentation import Profile
@@ -68,11 +68,35 @@ def sleeping_wheel(personality_session, monkeypatch):
     session.profile = Profile.COMPACT if profile == 'c4' else Profile.LARGE
     owner = compact.TogglesLayoutMici() if profile == 'c4' else large.TogglesLayout()
     owner.set_visible(False)
-    session._native_favorite_actions = lambda: session.native_favorite_actions(lambda: True, owner.request_personality, lambda: True)
+    session._native_favorite_actions = lambda: session.native_favorite_actions(lambda: True, owner.request_personality)
     return owner
 
   return NS(session=session, ui=ui, clock=clock, device=device, shown=shown, queue=queue, emit=emit,
             panel=panel, poll=lambda: caller.update_frame(star=session))
+
+
+@pytest.mark.parametrize('profile', ['c3', 'c4'])
+def test_direct_screen_off_action_toggles_asleep_and_awake(sleeping_wheel, profile):
+  test = sleeping_wheel
+  test.panel(profile)
+  test.ui.params.put('DistanceButtonControl', SCREEN_OFF_ACTION, block=True)
+
+  def toggle():
+    test.device.awake = not test.device.awake
+    return True
+
+  test.device.toggle_screen_off = toggle
+  event = test.emit(action=SCREEN_OFF_ACTION)
+  test.poll()
+  assert test.device.awake
+  test.session._mode = ShellMode.ONROAD
+  test.queue.append(event)
+  test.session._poll_wheel(test.clock[0])
+  assert test.device.awake
+  test.clock[0] += 100_000_000
+  test.emit(action=SCREEN_OFF_ACTION)
+  test.session._poll_wheel(test.clock[0])
+  assert not test.device.awake
 
 
 @pytest.mark.parametrize('profile', ['c3', 'c4'])
@@ -194,7 +218,7 @@ def test_sleeping_wheel_bookmark_uses_live_drive_not_last_render(sleeping_wheel,
   test = sleeping_wheel
   calls = []
   test.session._native_favorite_actions = lambda: test.session.native_favorite_actions(
-    lambda: calls.append('bookmark') or True, lambda _index: False, lambda: False)
+    lambda: calls.append('bookmark') or True, lambda _index: False)
   test.ui.params.put('DistanceButtonControl', 8, block=True)
   test.emit(action=8)
   test.ui.started = test.ui.sm['deviceState'].started = onroad

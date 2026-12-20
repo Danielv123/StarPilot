@@ -1,3 +1,4 @@
+from functools import cached_property
 from openpilot.starpilot.ui.raylib import rl
 import numpy as np
 import math
@@ -21,6 +22,7 @@ CONE_COLOR_ORANGE = (255, 115, 0)
 
 
 class DriverStateRenderer(Widget):
+  attention_warning = False
   BASE_SIZE = 60
   LINES_ANGLE_INCREMENT = 5
   AWARENESS_UNFULL_PERCENT = 95  # ~0.5s
@@ -31,9 +33,7 @@ class DriverStateRenderer(Widget):
     self._lines = lines
     self._inset = inset
 
-    # In line mode, track smoothed angles
     assert 360 % self.LINES_ANGLE_INCREMENT == 0
-    self._head_angles = {i * self.LINES_ANGLE_INCREMENT: FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps) for i in range(360 // self.LINES_ANGLE_INCREMENT)}
 
     self._is_active = False
     self._is_rhd = False
@@ -54,6 +54,12 @@ class DriverStateRenderer(Widget):
 
     # Load the driver face icons
     self.load_icons()
+
+  @cached_property
+  def _head_angles(self):
+    # Only the line renderer needs a filter per angle.
+    return {angle: FirstOrderFilter(0.0, 0.1, self._looking_center_filter.dt)
+            for angle in range(0, 360, self.LINES_ANGLE_INCREMENT)}
 
   def load_icons(self):
     """Load or reload the driver face icon texture"""
@@ -76,7 +82,7 @@ class DriverStateRenderer(Widget):
   @property
   def should_draw(self):
     return (self._should_draw and ui_state.sm["selfdriveState"].alertSize == AlertSize.none and
-            ui_state.sm.recv_frame["driverStateV2"] > ui_state.started_frame)
+            ui_state.received_since_started("driverStateV2"))
 
   def set_force_active(self, force_active: bool):
     """Force the dmoji to always appear active (green) regardless of actual state"""
@@ -102,9 +108,9 @@ class DriverStateRenderer(Widget):
     rl.draw_texture_ex(self._dm_person,
                        rl.Vector2(self._rect.x + (self._rect.width - self._dm_person.width) / 2,
                                   self._rect.y + (self._rect.height - self._dm_person.height) / 2), 0.0, 1.0,
-                       rl.Color(255, 255, 255, int(255 * 0.9 * self._fade_filter.x)))
+                       rl.Color(*((255, 115, 0) if self.attention_warning else (255, 255, 255)), int(255 * 0.9 * self._fade_filter.x)))
 
-    green_amount = self._color_fade_filter.update(0.0 if self._awareness_unfull else 1.0)
+    green_amount = self._color_fade_filter.update(0.0 if self._awareness_unfull or self.attention_warning else 1.0)
     if self.effective_active:
       source_rect = rl.Rectangle(0, 0, self._dm_cone.width, self._dm_cone.height)
       dest_rect = rl.Rectangle(
@@ -164,12 +170,14 @@ class DriverStateRenderer(Widget):
     sm = ui_state.sm
 
     dm_state = sm["driverMonitoringState"]
-    self._is_active = dm_state.activePolicy == log.DriverMonitoringState.MonitoringPolicy.vision
+    self._is_active = sm.valid["driverMonitoringState"] and dm_state.activePolicy == log.DriverMonitoringState.MonitoringPolicy.vision
     self._is_rhd = dm_state.isRHD
-    self._face_detected = dm_state.visionPolicyState.faceDetected
-    self._awareness_unfull = self.effective_active and dm_state.visionPolicyState.awarenessPercent < self.AWARENESS_UNFULL_PERCENT
-    self._face_pitch = dm_state.visionPolicyState.pose.pitch + math.radians(6)  # calib or DM pose is not accurate, add a fake upward pitch to bias forward
-    self._face_yaw = dm_state.visionPolicyState.pose.yaw * (1 if self._is_rhd else -1)  # undo sign flip in face_orientation_from_model to match UI convention
+    vision = dm_state.visionPolicyState
+    pose = vision.pose
+    self._face_detected = vision.faceDetected
+    self._awareness_unfull = self.effective_active and vision.awarenessPercent < self.AWARENESS_UNFULL_PERCENT
+    self._face_pitch = pose.pitch + math.radians(6)  # calib or DM pose is not accurate, add a fake upward pitch to bias forward
+    self._face_yaw = pose.yaw * (1 if self._is_rhd else -1)  # undo sign flip in face_orientation_from_model to match UI convention
 
     driverstate = sm["driverStateV2"]
     driver_data = driverstate.rightDriverData if self._is_rhd else driverstate.leftDriverData

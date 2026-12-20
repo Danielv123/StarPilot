@@ -151,7 +151,9 @@ def _configurations():
 
 
 def configurations():
+  from opendbc.car.gm.tests.test_volt_camera_cc import recorded_camera_cc_fingerprint
   from opendbc.car.gm.tests.test_volt_cc_f1 import params as f1_params
+  yield CarInterface.get_params(CAR.CHEVROLET_VOLT_CAMERA_CC, recorded_camera_cc_fingerprint(), [], False, True, False)
   yield f1_params()
   yield silverado_stock_params()
   for cp in _configurations():
@@ -382,7 +384,7 @@ class TestGmAol(unittest.TestCase):
       self.assertFalse(card.CP.openpilotLongitudinalControl)
       self.assertEqual(card.CP.safetyConfigs[0].safetyParam, 16)
       self.assertEqual(card.CP.alternativeExperience, 32)
-      self.assertIsNotNone(card.aol_card_intent)
+      assert card.aol_card_intent is not None
       cs = structs.CarState(canValid=True, gearShifter='drive', vEgo=20.)
       cs.cruiseState.available = True
       cs.cruiseState.enabled = False
@@ -909,6 +911,7 @@ class TestGmAol(unittest.TestCase):
         selected = self.card(factory_params(alpha=False), settings)
         controls = Controls()
         sd = SelfdriveD.__new__(SelfdriveD)
+        sd.requested_experimental_mode = False
         sd.CP, sd.initialized, sd.aol_replay = selected.CP, True, True
         sd.aol_session_id, sd.aol_axis_decision = 'calibration-test', AxisDecision()
         sd.aol_authority_lost = False
@@ -971,7 +974,7 @@ class TestGmAol(unittest.TestCase):
             self.assertTrue(sd.events.contains(ET.SOFT_DISABLE))
           with patch('openpilot.selfdrive.selfdrived.selfdrived.REPLAY', True), \
                patch.object(sd, 'data_sample', side_effect=lambda sd=sd, cs=cs, now=now: sample_car_state(sd, cs, now)), patch.object(sd, 'update_events'), \
-               patch.object(sd, 'update_alerts'), patch.object(sd, 'update_conditional_mode'), \
+               patch.object(sd, 'update_alerts'), \
                patch.object(sd, 'publish_selfdriveState'):
             sd.step()
           self.assertEqual(sd.aol_axis_decision.lateral_active, expected, phase)
@@ -1012,6 +1015,7 @@ class TestGmAol(unittest.TestCase):
       cs = structs.CarState(canValid=True, vEgo=20., gearShifter='drive', gasPressed=True)
       cs.cruiseState.available = cs.cruiseState.enabled = True
       sd = SelfdriveD.__new__(SelfdriveD)
+      sd.requested_experimental_mode = False
       sd.CP, sd.initialized, sd.aol_replay = cp, True, True
       sd.enabled = sd.active = True
       sd.aol_car_state_log_ns = now
@@ -1067,7 +1071,7 @@ class TestGmAol(unittest.TestCase):
                                      calibration.as_reader(), monitoring.as_reader()])
         with patch('openpilot.selfdrive.selfdrived.selfdrived.REPLAY', True), \
              patch.object(sd, 'data_sample', side_effect=lambda sd=sd, cs=cs, now=now: sample_car_state(sd, cs, now)), patch.object(sd, 'update_events'), \
-             patch.object(sd, 'update_alerts'), patch.object(sd, 'update_conditional_mode'), \
+             patch.object(sd, 'update_alerts'), \
              patch.object(sd, 'publish_selfdriveState'):
           sd.step()
         self.assertTrue(sd.aol_axis_decision.lateral_active)
@@ -1083,8 +1087,11 @@ class TestGmAol(unittest.TestCase):
           axis.aolAxisState.observedMonoTime, axis.aolAxisState.validUntilMonoTime = now, now + 30_000_000
           state = messaging.new_message('carState', valid=True, logMonoTime=now)
           state.carState = cs
+          assert controls is not None
           controls.sm.update_msgs((now + 1_000) / 1e9, [axis.as_reader(), receipt.as_reader(), state.as_reader()])
+          assert controls is not None
           command, lateral_log = controls.state_control()
+          assert controls is not None
           controls.publish(command, lateral_log)
           self.assertTrue(command.latActive)
           self.assertEqual(command.longActive, not cs.seatbeltUnlatched)
@@ -1197,6 +1204,7 @@ class TestGmAol(unittest.TestCase):
       controls = Controls()
       self.assertEqual(controls.CP.to_dict(), cp.to_dict())
       sd = SelfdriveD.__new__(SelfdriveD)
+      sd.requested_experimental_mode = False
       sd.CP, sd.initialized, sd.aol_replay = cp, True, True
       sd.enabled = sd.active = False
       sd.aol_session_id, sd.aol_axis_decision = 'volt-brake', AxisDecision()
@@ -1315,7 +1323,7 @@ class TestGmAol(unittest.TestCase):
           sd.events = events
           with patch('openpilot.selfdrive.selfdrived.selfdrived.REPLAY', True), \
                patch.object(sd, 'data_sample', return_value=cs), patch.object(sd, 'update_events'), \
-               patch.object(sd, 'update_alerts'), patch.object(sd, 'update_conditional_mode'), \
+               patch.object(sd, 'update_alerts'), \
                patch.object(sd, 'publish_selfdriveState'):
             sd.step()
           actual_lat = expected_lat and tick != 135
@@ -1418,6 +1426,7 @@ class TestGmAol(unittest.TestCase):
       controls = Controls()
       self.assertEqual(controls.CP.to_dict(), cp.to_dict())
       sd = SelfdriveD.__new__(SelfdriveD)
+      sd.requested_experimental_mode = False
       sd.CP, sd.initialized, sd.aol_replay = cp, True, True
       sd.enabled = sd.active = False
       sd.aol_session_id, sd.aol_axis_decision = 'ascm-acc-fault', AxisDecision()
@@ -1519,7 +1528,7 @@ class TestGmAol(unittest.TestCase):
           sd.events = events
           with patch('openpilot.selfdrive.selfdrived.selfdrived.REPLAY', True), \
                patch.object(sd, 'data_sample', return_value=cs), patch.object(sd, 'update_events'), \
-               patch.object(sd, 'update_alerts'), patch.object(sd, 'update_conditional_mode'), \
+               patch.object(sd, 'update_alerts'), \
                patch.object(sd, 'publish_selfdriveState'):
             sd.step()
           expected_lat = expected_latch and not fault and tick != 20

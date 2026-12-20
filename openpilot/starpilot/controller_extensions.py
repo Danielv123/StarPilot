@@ -24,6 +24,11 @@ class ResumePlanInputs:
 def configure_controller(CI, params):
   cp = CI.CP
   controller = CI.CC
+  if controller is not None and cp.brand == "volkswagen":
+    from openpilot.starpilot.car.volkswagen.preferences import MUTE_CLUSTER_TAKEOVER, cluster_takeover_mute_supported
+    from openpilot.starpilot.saved_source import read_saved
+    controller.mute_cluster_takeover = (cluster_takeover_mute_supported(cp) and
+                                       read_saved(params, MUTE_CLUSTER_TAKEOVER, 8) == (b"1", True))
   from openpilot.starpilot.car.ford.cluster_preferences import FordClusterPreference, qualified as cluster_qualified
   if controller is not None and cluster_qualified(cp):
     controller.hands_free_cluster_input = FordClusterPreference(params)
@@ -112,10 +117,9 @@ def configure_controller(CI, params):
   from opendbc.car.gm.values import is_volt_longitudinal
   if controller is not None and is_volt_longitudinal(cp) and controller.volt_sng:
     try:
-      from opendbc.car.gm.values import GMFlags, is_volt_ascm_longitudinal, is_volt_sdgm_profile
+      from opendbc.car.gm.steering_authority import monitored_profile
       controller.volt_sng_plan_input = ResumePlanInputs(
-        boottime=(is_volt_sdgm_profile(cp, longitudinal=True) and cp.safetyConfigs[0].safetyParam == 0x5007 or
-                  cp.alternativeExperience == 32 and not cp.flags & GMFlags.PEDAL_LONG and is_volt_ascm_longitudinal(cp)))
+        boottime=monitored_profile(cp))
     except OSError:
       controller.volt_sng_plan_input = None
       cloudlog.exception('Optional Volt resume input transport unavailable')
@@ -175,6 +179,9 @@ def configure_controller(CI, params):
 
 
 def observe_controller_can(CI, can_list):
+  if getattr(CI, 'preap_radar_runtime', None) is not None:
+    from openpilot.starpilot.car.tesla.radar_donor_runtime import observe as observe_preap_radar
+    observe_preap_radar(CI, can_list)
   controller = getattr(CI, "CC", None)
   if controller is not None and CI.CP.brand == 'ford':
     from openpilot.starpilot.car.ford.bluepilot import FordBluePilotController
@@ -183,6 +190,9 @@ def observe_controller_can(CI, can_list):
 
 
 def order_controller_can(CI, frames):
+  if getattr(CI, 'preap_radar_runtime', None) is not None:
+    from openpilot.starpilot.car.tesla.radar_donor_runtime import extend as extend_preap_radar
+    return extend_preap_radar(CI, frames)
   controller = getattr(CI, "CC", None)
   if controller is not None and getattr(getattr(CI, 'CP', None), 'brand', None) == 'ford':
     from openpilot.starpilot.car.ford.bluepilot import FordBluePilotController

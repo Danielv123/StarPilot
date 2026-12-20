@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.starpilot.ui.brand import DISPLAY_VERSION
+from openpilot.starpilot.software.operation import operation
 
 
 MAX_FIELD_BYTES = 256
@@ -27,12 +29,12 @@ def _fast_state(raw):
   try:
     value = json.loads(raw) if raw is not None else None
     if not isinstance(value, dict) or value.get("version") != 1 or value.get("stage") not in (
-        "preparing", "fetching", "validating", "applying", "submodules", "rebooting", "complete", "error", "finalizing"):
+        "preparing", "fetching", "validating", "applying", "agnos", "submodules", "rebooting", "complete", "error", "finalizing"):
       return None
     detail = value.get("detail")
-    if not isinstance(detail, str) or len(detail) > 512:
+    if not isinstance(detail, str):
       return None
-    result = {"stage": value["stage"], "detail": detail}
+    result = {"stage": value["stage"], "detail": detail[:512]}
     if type(value.get('background')) is bool:
       result['background'] = value['background']
     percent = value.get('percent')
@@ -41,16 +43,24 @@ def _fast_state(raw):
     check = value.get('check')
     if (isinstance(check, dict) and check.get('state') in ('checking', 'complete', 'error') and
         isinstance(check.get('branch'), str) and len(check['branch']) <= 128 and
-        isinstance(check.get('detail'), str) and len(check['detail']) <= 512):
+        isinstance(check.get('detail'), str)):
       completed = check.get('completedAt')
       if completed is None or type(completed) in (int, float) and 0 <= completed < float('inf'):
         result['check'] = {key: check[key] for key in ('state', 'branch', 'detail', 'completedAt') if key in check}
+        result['check']['detail'] = check['detail'][:512]
+    request = operation(value.get('operation'))
+    if request is not None:
+      result['operation'] = request
     return result
   except (TypeError, ValueError):
     return None
 
 
 class SoftwareUnavailable(Exception):
+  pass
+
+
+class _SnapshotRace(SoftwareUnavailable):
   pass
 
 
@@ -84,8 +94,9 @@ def _time(raw: bytes | None) -> str | None:
   if text is None:
     return None
   try:
-    parsed = datetime.fromisoformat(text)
-    if parsed.isoformat() != text:
+    normalized = text[:-1] + '+00:00' if text.endswith('Z') else text
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.isoformat() != normalized:
       return None
     if parsed.tzinfo is None:
       parsed = parsed.replace(tzinfo=UTC)
@@ -130,11 +141,11 @@ class SoftwareStatus:
           break
         content.extend(chunk)
       after = os.fstat(fd)
-      try:
-        named = os.stat(key, dir_fd=root_fd, follow_symlinks=False)
-      except OSError:
-        raise SoftwareUnavailable from None
-      if _identity(before) != _identity(after) or _identity(before) != _identity(named) or len(content) > limit:
+      if _identity(before) != _identity(after):
+        raise _SnapshotRace
+      if len(content) > limit:
+        if key == 'UpdaterFastState':
+          return None, _identity(before)
         raise SoftwareUnavailable
       return bytes(content), _identity(before)
     except OSError:
@@ -143,6 +154,16 @@ class SoftwareStatus:
       os.close(fd)
 
   def snapshot(self) -> dict:
+    for attempt in range(4):
+      try:
+        return self._snapshot()
+      except _SnapshotRace:
+        if attempt == 3:
+          raise SoftwareUnavailable from None
+        time.sleep(.002 * (attempt + 1))
+    raise SoftwareUnavailable
+
+  def _snapshot(self) -> dict:
     root = self._root()
     try:
       # Params stores its active directory behind a symlink. A retained device
@@ -156,15 +177,6 @@ class SoftwareStatus:
     try:
       opened = os.fstat(fd)
       captured = {key: self._read(fd, key) for key in FIELDS}
-      for key, (_, selected) in captured.items():
-        try:
-          named = os.stat(key, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-          if selected is None:
-            continue
-          raise SoftwareUnavailable from None
-        if selected is None or _identity(named) != selected or not stat.S_ISREG(named.st_mode):
-          raise SoftwareUnavailable
       current = os.stat(root)
       if Path(os.readlink(root)) != target or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
         raise SoftwareUnavailable

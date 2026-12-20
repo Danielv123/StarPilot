@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_FORD_H
+#define SAFETY_MODES_FORD_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/ford_param.h"
@@ -234,7 +235,7 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     // gas cmd limits
     // Signal: AccPrpl_A_Rq & AccPrpl_A_Pred
     .max_gas = 850,          //  3.5 m/s^2
-    .min_gas = 450,          // -0.5 m/s^2
+    .min_gas = 300,          // -2.0 m/s^2, regen braking through the propulsion request
     .inactive_gas = 0,       // -5.0 m/s^2
   };
 
@@ -632,3 +633,5 @@ const safety_hooks ford_hooks = {
   .compute_checksum = ford_compute_checksum,
   .get_quality_flag_valid = ford_get_quality_flag_valid,
 };
+
+#endif  // SAFETY_MODES_FORD_H

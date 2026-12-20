@@ -52,7 +52,9 @@ def test_hkg_default_toggle_and_explicit_mapping_are_displayed_truthfully(tmp_pa
   params.put('LKASButtonControl', 8, block=True)
   rows = {row.key: row for row in wheel.rows()}
   assert rows['wheel:LKASButtonControl'].value == 'Bookmark'
-  assert rows['wheel:MainCruiseButtonControl'].value == 'Toggle AOL'
+  assert rows['wheel:MainCruiseButtonControl'].value == 'Off'
+  assert 'can still toggle' in rows['wheel:MainCruiseButtonControl'].reason
+  assert params.get('MainCruiseButtonControl') == 0
   assert params.get('LKASButtonControl') == 8
 
 
@@ -63,7 +65,13 @@ def test_mach_e_fixed_lkas_role_matches_actual_intent_and_cannot_claim_off(tmp_p
   rows = {row.key: row for row in wheel.rows()}
   lkas = rows['wheel:LKASButtonControl']
   assert lkas.value == 'Toggle AOL' and 'Toggle AOL' in lkas.choices
-  assert lkas.available and 'also toggles AOL' in lkas.reason
+  assert lkas.available
+  for code, label in ((8, 'Bookmark'), (0, 'Off')):
+    params.put('LKASButtonControl', code, block=True)
+    current = next(row for row in wheel.rows() if row.key == 'wheel:LKASButtonControl')
+    assert current.value == label
+    assert 'also toggles AOL' not in current.reason
+  params.remove('LKASButtonControl')
   main = rows['wheel:MainCruiseButtonControl']
   assert main.value == 'Factory cruise / AOL'
   assert not main.available and not main.choices
@@ -124,3 +132,37 @@ def test_mazda_cancel_assignment_reaches_wheel_publisher_without_missing_import(
   state.buttonEvents = [structs.CarState.ButtonEvent(type='cancel', pressed=False)]
   commands = publisher.observe(params, cp, state, now_ns=30_000_000, drive_id=1)
   assert commands == (('CancelButtonControl', 8),), (capture(params), publisher.mapping, publisher.cancel_tracker.__dict__, publisher.axis_keys)
+
+
+@pytest.mark.parametrize('alpha', [False, True])
+@pytest.mark.parametrize('saved,label,armed', [(None, 'Toggle AOL', True), (0, 'Off', False),
+                                              (8, 'Bookmark', False), (9, 'Toggle AOL', True)])
+def test_odyssey_default_lkas_matches_intent_and_preserves_saved_action(tmp_path, alpha, saved, label, armed):
+  from opendbc.car.honda.tests.test_alt_radar_stock_aol_parity import factory
+  from opendbc.car.honda.values import CAR as HONDA
+  from openpilot.starpilot.aol.intent import read_settings
+  from openpilot.starpilot.car.honda.aol import create_intent
+
+  params = Params(str(tmp_path))
+  params.put_bool('AlwaysOnLateral', True, block=True)
+  if saved is not None:
+    params.put('LKASButtonControl', saved, block=True)
+  cp = factory(HONDA.HONDA_ODYSSEY_5G_MMR, alt=True, alpha=alpha)
+  assert cp.openpilotLongitudinalControl == alpha
+  wheel = WheelFeature(owner(params, cp))
+  row = next(row for row in wheel.rows() if row.key == 'wheel:LKASButtonControl')
+  assert row.value == label
+  intent = create_intent(cp, read_settings(params))
+  cs = structs.CarState(canValid=True, gearShifter='drive', vEgo=25.)
+  cs.cruiseState.available = True
+  intent.update(cs, now_ns=1, fault_active=False)
+  cs.buttonEvents = [structs.CarState.ButtonEvent(type='lkas', pressed=True)]
+  intent.update(cs, now_ns=2, fault_active=False)
+  assert intent.allowed_latch == armed
+  if armed:
+    cs.buttonEvents = [structs.CarState.ButtonEvent(type='lkas', pressed=False)]
+    intent.update(cs, now_ns=3, fault_active=False)
+    cs.buttonEvents = [structs.CarState.ButtonEvent(type='lkas', pressed=True)]
+    intent.update(cs, now_ns=4, fault_active=False)
+    assert not intent.allowed_latch
+  assert params.get('LKASButtonControl') == saved

@@ -117,6 +117,7 @@ def parse_po(path: str | Path) -> tuple[POEntry | None, list[POEntry]]:
 
     m = re.match(r'msgstr\[(\d+)]\s+(.*)', stripped)
     if m:
+      assert cur is not None
       plural_idx = int(m.group(1))
       cur.msgstr_plural[plural_idx] = _parse_quoted(m.group(2))
       cur_field = 'msgstr_plural'
@@ -130,6 +131,7 @@ def parse_po(path: str | Path) -> tuple[POEntry | None, list[POEntry]]:
       continue
 
     if stripped.startswith('"'):
+      assert cur is not None
       val = _parse_quoted(stripped)
       if cur_field == 'msgid':
         cur.msgid += val
@@ -272,7 +274,7 @@ def _build_po_header(language: str) -> POEntry:
   )
 
 
-def generate_pot(entries: list[POEntry], pot_path: str | Path) -> None:
+def generate_pot(entries: list[POEntry], pot_path: str | Path, *, keep_translated_extras: bool = False) -> None:
   """Generate a .pot template file from extracted entries."""
   write_po(pot_path, _build_pot_header(), entries)
 
@@ -286,6 +288,7 @@ PLURAL_FORMS: dict[str, str] = {
   'es': 'nplurals=2; plural=(n != 1);',
   'pt-BR': 'nplurals=2; plural=(n > 1);',
   'tr': 'nplurals=2; plural=(n != 1);',
+  'ro': 'nplurals=3; plural=(n==1 ? 0 : (n==0 || (n%100 > 0 && n%100 < 20)) ? 1 : 2);',
   'uk': 'nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);',
   'th': 'nplurals=1; plural=0;',
   'zh-CHT': 'nplurals=1; plural=0;',
@@ -301,7 +304,7 @@ def init_po(pot_path: str | Path, po_path: str | Path, language: str) -> None:
   _, entries = parse_po(pot_path)
   plural_forms = PLURAL_FORMS.get(language, 'nplurals=2; plural=(n != 1);')
 
-  nplurals = int(re.search(r'nplurals=(\d+)', plural_forms).group(1))
+  nplurals = int(re.findall(r'nplurals=(\d+)', plural_forms)[0])
   for e in entries:
     if e.is_plural:
       e.msgstr_plural = dict.fromkeys(range(nplurals), '')
@@ -311,7 +314,7 @@ def init_po(pot_path: str | Path, po_path: str | Path, language: str) -> None:
 
 # ──── PO merge (replaces msgmerge) ────
 
-def merge_po(po_path: str | Path, pot_path: str | Path) -> None:
+def merge_po(po_path: str | Path, pot_path: str | Path, *, keep_translated_extras: bool = False) -> None:
   """Update a .po file with entries from a .pot template (replaces msgmerge --update)."""
   _, po_entries = parse_po(po_path)
   _, pot_entries = parse_po(pot_path)
@@ -331,6 +334,10 @@ def merge_po(po_path: str | Path, pot_path: str | Path) -> None:
       merged.append(old)
     else:
       merged.append(pot_e)
+
+  if keep_translated_extras:
+    template_ids = {e.msgid for e in pot_entries}
+    merged.extend(e for e in po_entries if e.msgid not in template_ids and (e.msgstr or any(e.msgstr_plural.values())))
 
   merged.sort(key=lambda e: e.msgid)
   write_po(po_path, _build_po_header(language), merged)

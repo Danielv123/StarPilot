@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { SoftwareStatusFeed, SoftwarePage, validSoftwareSnapshot, softwareProgress } from "../web/js/software-status.js"
+import { SoftwareStatusFeed, SoftwarePage, validSoftwareSnapshot, softwareProgress, estimateUpdateProgress } from "../web/js/software-status.js"
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
 const installed = { version: "fixture", branch: "Dom", commit: "a".repeat(40) }
@@ -10,6 +10,21 @@ const operations = { parked: true, availableBranches: ["Dom", "beta"], selectedT
 const snapshot = (changes = {}) => ({ schemaVersion: 1, installed, updater, operations, ...changes })
 const request = (action, state = "pending", target = null, error = null) => ({ id: "one", action, target, state, error })
 const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
+
+let estimate = estimateUpdateProgress(null, 'fetching', 10, 0)
+estimate = estimateUpdateProgress(estimate, 'fetching', 30, 10000)
+assert.equal(SoftwarePage.computed.progressTiming.call({ progressEstimate: estimate }), '~35s left')
+estimate = estimateUpdateProgress(estimate, 'fetching', 30, 26001)
+assert.equal(SoftwarePage.computed.progressTiming.call({ progressEstimate: estimate }), 'Stalled — still working')
+assert.equal(estimateUpdateProgress(estimate, 'validating', 5, 27000).rate, null)
+assert.equal(estimateUpdateProgress(estimate, 'unknown', 5, 27000), null)
+estimate = estimateUpdateProgress(null, 'fetching', 100, 0)
+estimate = estimateUpdateProgress(estimate, 'fetching', 100, 16000)
+assert.equal(SoftwarePage.computed.progressTiming.call({ progressEstimate: estimate }), '')
+assert.equal(SoftwarePage.computed.progressStep.call({ metadataProgress: {}, reportedProgress: { active: true },
+  operations: { progress: { stage: 'fetching' } } }), null)
+assert.equal(SoftwarePage.computed.progressStep.call({ metadataProgress: null, reportedProgress: { active: true },
+  backgroundProgress: null, operations: { progress: { stage: 'agnos' } } }), 3)
 
 function fixture(includeHistory = true, restarting = () => {}, preparing = () => {}, cancelPreparation = () => {}) {
   const requests = [], states = [], timers = new Map()
@@ -42,6 +57,14 @@ assert.ok(validSoftwareSnapshot(snapshot({ operations: { ...operations,
 assert.equal(validSoftwareSnapshot(snapshot({ operations: { ...operations,
   availableBranches: Array.from({ length: 257 }, (_, index) => `published-${index}`) } })), false)
 
+const retry = fixture()
+retry.feed.start()
+await retry.reply(0, snapshot({ operations: { ...operations, canUpdateAnyway: true,
+  request: request("update", "failed", "Dom", "Update would overwrite untracked data") } }))
+retry.feed.action("update-anyway", "Dom")
+assert.deepEqual(JSON.parse(retry.requests[1].options.body), {action: "update-anyway", branch: "Dom"})
+retry.feed.stop()
+
 const statusOnly = fixture()
 statusOnly.feed.start()
 await statusOnly.reply(0, { schemaVersion: 1, installed, updater })
@@ -51,6 +74,49 @@ assert.equal(statusOnly.states.at(-1).data.operations.canCheck, false)
 statusOnly.feed.action("check")
 assert.equal(statusOnly.requests.length, 1)
 statusOnly.feed.stop()
+
+// A foreground status timeout preserves the last sample and retries without a reload.
+const statusTimeout = fixture()
+statusTimeout.feed.start()
+await statusTimeout.reply(0, snapshot())
+statusTimeout.fire(5000)
+statusTimeout.fire(5000)
+const reconnecting = statusTimeout.states.at(-1)
+assert.equal(reconnecting.data.installed.commit, installed.commit)
+assert.equal(reconnecting.error, "")
+assert.equal(reconnecting.refreshingStatus, true)
+assert.equal(SoftwarePage.computed.updateBanner.call(reconnecting).message, "Reconnecting to the updater…")
+statusTimeout.feed.action("check")
+assert.equal(statusTimeout.requests.length, 2)
+statusTimeout.fire(2000)
+await statusTimeout.reply(2, snapshot())
+assert.equal(statusTimeout.states.at(-1).refreshingStatus, false)
+
+// Hiding the page cancels only a read, and returning asks for a fresh snapshot.
+statusTimeout.fire(5000)
+statusTimeout.feed.setVisible(false)
+assert.equal(statusTimeout.requests[3].options.signal.aborted, true)
+assert.equal(statusTimeout.timers.size, 0)
+statusTimeout.feed.setVisible(true)
+assert.equal(statusTimeout.requests.length, 5)
+assert.equal(statusTimeout.requests[4].options.method, undefined)
+await statusTimeout.reply(4, snapshot())
+
+// An action can survive hiding the tab. A lost reply triggers status reads only.
+statusTimeout.feed.action("check")
+statusTimeout.feed.setVisible(false)
+assert.equal(statusTimeout.requests[5].options.signal.aborted, false)
+statusTimeout.fire(12000)
+assert.equal(statusTimeout.timers.size, 0)
+statusTimeout.feed.setVisible(true)
+const confirming = statusTimeout.states.at(-1)
+assert.equal(confirming.uncertain, true)
+assert.equal(SoftwarePage.computed.updateProgress.call({ ...confirming, initialChecking: true }), null)
+assert.equal(SoftwarePage.computed.updateBanner.call(confirming).message, "Waiting for the device to confirm the last action…")
+await statusTimeout.reply(6, snapshot({ operations: { ...operations, request: request("check") } }))
+assert.equal(statusTimeout.states.at(-1).uncertain, false)
+assert.equal(statusTimeout.requests.filter(({ options }) => options.method === "POST").length, 1)
+statusTimeout.feed.stop()
 
 const unavailable = fixture()
 unavailable.feed.start()
@@ -64,6 +130,35 @@ await unavailable.reply(1, snapshot())
 assert.equal(unavailable.states.at(-1).status, "ready")
 assert.equal(unavailable.states.at(-1).error, "")
 unavailable.feed.stop()
+
+// A transient 503 while opening must stay in the loading state after mounted() ends.
+const initialView = { initialChecking: false, status: "loading", error: "", requestMessage: () => "" }
+assert.equal(SoftwarePage.computed.updateBanner.call(initialView), null)
+assert.equal(SoftwarePage.computed.updateProgress.call(initialView).label, "Reading update status")
+
+// An initial automatic check can be accepted before its response snapshot fails.
+const checkUnavailable = fixture(true, () => assert.fail("metadata status loss is not a restart"))
+checkUnavailable.feed.start()
+await checkUnavailable.reply(0, snapshot())
+checkUnavailable.feed.action("check")
+await checkUnavailable.reply(1, { error: "Software updates are unavailable" }, 503)
+const confirmingCheck = checkUnavailable.states.at(-1)
+assert.equal(confirmingCheck.error, "")
+assert.equal(confirmingCheck.uncertain, true)
+assert.equal(SoftwarePage.computed.updateBanner.call(confirmingCheck).message,
+  "Waiting for the device to confirm the last action…")
+checkUnavailable.fire(1000)
+await checkUnavailable.reply(2, snapshot({ operations: { ...operations, request: request("check", "complete", "Dom") } }))
+assert.equal(checkUnavailable.states.at(-1).uncertain, false)
+assert.equal(checkUnavailable.requests.filter(({ options }) => options.method === "POST").length, 1)
+checkUnavailable.fire(5000)
+await checkUnavailable.reply(3, { error: "Software status is unavailable" }, 503)
+assert.equal(checkUnavailable.states.at(-1).error, "")
+assert.equal(checkUnavailable.states.at(-1).refreshingStatus, true)
+checkUnavailable.fire(2000)
+await checkUnavailable.reply(4, snapshot())
+assert.equal(checkUnavailable.states.at(-1).refreshingStatus, false)
+checkUnavailable.feed.stop()
 
 const persistentUnavailable = fixture()
 persistentUnavailable.feed.start()
@@ -85,13 +180,31 @@ restartingUpdate.feed.start()
 await restartingUpdate.reply(0, snapshot({ operations: { ...operations, canFastUpdate: true } }))
 restartingUpdate.feed.action("update", "Dom")
 assert.equal(preparedUpdates.length, 1, "update intent is saved before the request can disconnect")
-await restartingUpdate.reply(1, snapshot({ operations: { ...operations, canFastUpdate: true, request: request("update", "pending", "Dom") } }))
+const updating = snapshot({ updater: { ...updater, state: "updating..." },
+  operations: { ...operations, canFastUpdate: true, progress: { stage: "applying", detail: "", percent: 42 },
+    request: request("update", "pending", "Dom") } })
+await restartingUpdate.reply(1, updating)
 assert.deepEqual(restartScreens, [], "accepted updates keep their progress page visible")
 restartingUpdate.fire(1000)
-await restartingUpdate.reply(2, snapshot({ updater: { ...updater, state: "updating..." },
+const updaterGap = snapshot({ updater: { ...updater, state: "updating..." },
   operations: { ...operations, updaterAvailable: false, progress: { stage: "unavailable", detail: "Waiting for the device updater service…", percent: null },
-    request: request("update", "pending", "Dom") } }))
-assert.equal(restartScreens.at(-1).target, "Dom", "loss of the updater service during an update starts reconnecting immediately")
+    request: request("update", "pending", "Dom") } })
+await restartingUpdate.reply(2, updaterGap)
+assert.deepEqual(restartScreens, [], "one unavailable updater sample does not replace the progress bar")
+const gapView = restartingUpdate.states.at(-1)
+const progress = softwareProgress(gapView.data.updater, gapView.data.operations)
+assert.equal(gapView.refreshingStatus, true)
+assert.equal(progress.percent, 42)
+assert.deepEqual(SoftwarePage.computed.updateProgress.call({ ...gapView, operations: gapView.data.operations, reportedProgress: progress }), progress)
+restartingUpdate.fire(2000)
+await restartingUpdate.reply(3, updating)
+assert.equal(restartingUpdate.states.at(-1).refreshingStatus, false)
+assert.deepEqual(restartScreens, [])
+restartingUpdate.fire(1000)
+await restartingUpdate.reply(4, updaterGap)
+restartingUpdate.fire(2000)
+await restartingUpdate.reply(5, updaterGap)
+assert.equal(restartScreens.at(-1).target, "Dom", "a sustained loss of the updater service still starts reconnecting")
 restartingUpdate.feed.stop()
 
 const delayedRestarts = []
@@ -107,6 +220,29 @@ delayedRestart.fire(2000)
 await delayedRestart.fail(3)
 assert.equal(delayedRestarts.at(-1).target, "Dom", "connection loss starts the reconnect screen")
 delayedRestart.feed.stop()
+
+const statusGap = fixture()
+statusGap.feed.start()
+await statusGap.reply(0, snapshot({ operations: { ...operations, canFastUpdate: true } }))
+statusGap.feed.action("update", "Dom")
+await statusGap.reply(1, snapshot({ operations: { ...operations, request: request("update", "pending", "Dom") } }))
+statusGap.fire(1000)
+await statusGap.reply(2, { error: "Updater status is unavailable" }, 503)
+assert.equal(statusGap.states.at(-1).error, "")
+assert.equal(statusGap.states.at(-1).refreshingStatus, true)
+assert.equal(statusGap.states.at(-1).data.operations.request.state, "pending")
+statusGap.fire(2000)
+statusGap.fire(5000) // One status request times out; this is not an update failure.
+assert.equal(statusGap.states.at(-1).error, "")
+assert.equal(statusGap.states.at(-1).refreshingStatus, true)
+statusGap.fire(4000)
+await statusGap.reply(4, { error: "Updater status is unavailable" }, 503)
+statusGap.fire(8000)
+await statusGap.reply(5, snapshot({ operations: { ...operations, request: request("update", "failed", "Dom", "Install failed") } }))
+assert.equal(statusGap.states.at(-1).refreshingStatus, false)
+assert.equal(statusGap.states.at(-1).data.operations.request.error, "Install failed")
+assert.equal(statusGap.requests.filter(item => item.options.method === "POST").length, 1)
+statusGap.feed.stop()
 
 let canceledPreparation = 0
 const rejectedUpdate = fixture(true, () => {}, () => {}, () => canceledPreparation++)
@@ -244,12 +380,11 @@ uncertain.feed.action("check")
 assert.equal(uncertain.requests.length, 2)
 uncertain.fire(2000)
 await uncertain.reply(2, snapshot({ operations: { ...operations, request: { ...request("check", "complete", "Dom"), id: "old" } } }))
-assert.equal(uncertain.states.at(-1).uncertain, true) // A retained older request does not resolve the new one.
-uncertain.feed.action("check")
-assert.equal(uncertain.requests.length, 3)
-uncertain.fire(1000)
-await uncertain.reply(3, snapshot({ operations: { ...operations, request: request("check", "pending", "Dom") } }))
 assert.equal(uncertain.states.at(-1).uncertain, false)
+assert.match(uncertain.states.at(-1).notice, /could not be confirmed/)
+uncertain.feed.action("check")
+assert.equal(uncertain.requests.length, 4)
+await uncertain.reply(3, snapshot({ operations: { ...operations, request: request("check", "pending", "Dom") } }))
 assert.equal(uncertain.timers.size, 1)
 uncertain.feed.stop()
 assert.equal(uncertain.timers.size, 0)
@@ -342,7 +477,7 @@ assert.match(SoftwarePage.template, /@change="changeBranch"/)
 assert.match(SoftwarePage.template, /Download only/)
 assert.match(SoftwarePage.template, /Select previous version/)
 assert.doesNotMatch(SoftwarePage.template, /Save target/)
-assert.match(SoftwarePage.template, /displayVersion \?\? data\.installed\.version/)
+assert.match(SoftwarePage.template, /shown\(data\.installed\.displayVersion\)/)
 
 const preferences = fixture()
 preferences.feed.start()
@@ -524,7 +659,7 @@ const updateView = { ...SoftwarePage.data(), data: snapshot(), operations: { ...
 for (const key of ['pending', 'reportedProgress', 'metadataProgress', 'backgroundProgress', 'updateProgress', 'updateAvailable', 'osUpdateRequired', 'updateBanner', 'repositoryUrl', 'commitUrl', 'commitsUrl']) {
   Object.defineProperty(updateView, key, { get: () => SoftwarePage.computed[key].call(updateView) })
 }
-assert.equal(updateView.updateProgress.label, 'Checking for updates')
+assert.equal(updateView.updateProgress.label, 'Reading update status')
 assert.equal(updateView.updateBanner, null)
 updateView.initialChecking = false
 assert.deepEqual(updateView.updateBanner, { tone: 'success', message: 'Update Available' })
@@ -561,6 +696,58 @@ const ready = { actionDisabled: false, draftBranch: "Dom", operations: { canInst
 assert.equal(SoftwarePage.computed.canUpdate.call(ready), true)
 SoftwarePage.methods.askUpdate.call(ready)
 assert.equal(ready.installed, true)
+// Browsing Stable does not retarget an already-downloaded Testing update.
+const returnToStable = page('stable', ['stable', 'testing'], 'testing')
+returnToStable.draftBranch = 'stable'
+returnToStable.data.updater = { ...updater, targetBranch: 'testing', targetChangeFound: false, finalizedUpdateReady: true }
+returnToStable.operations = { ...returnToStable.operations, canInstall: false, canFastUpdate: true }
+Object.defineProperty(returnToStable, 'branchChanging', { get: () => SoftwarePage.computed.branchChanging.call(returnToStable) })
+assert.equal(returnToStable.branchChanging, true)
+assert.equal(SoftwarePage.computed.canUpdate.call(returnToStable), true)
+
+const currentBuild = page('testing', ['stable', 'testing'], 'testing')
+currentBuild.draftBranch = 'testing'
+currentBuild.operations.canFastUpdate = true
+currentBuild.data.updater = {...updater, targetChangeFound:false, finalizedUpdateReady:false, lastFetchAt:'2026-12-09T12:00:00Z'}
+assert.equal(SoftwarePage.computed.canUpdate.call(currentBuild), false)
+assert.equal(SoftwarePage.computed.stagedDownloadAt.call(currentBuild), null)
+currentBuild.data.updater.finalizedUpdateReady = true
+currentBuild.operations.preparedCommit = 'b'.repeat(40)
+assert.equal(SoftwarePage.computed.stagedDownloadAt.call(currentBuild), '2026-12-09T12:00:00Z')
+currentBuild.operations.preparedCommit = currentBuild.data.installed.commit
+assert.equal(SoftwarePage.computed.stagedDownloadAt.call(currentBuild), null)
+assert.match(SoftwarePage.template, /button v-else type="button" class="gx-btn" :disabled="actionDisabled \|\| !canUpdate" @click="askUpdate"/)
+assert.match(SoftwarePage.template, /span v-if="stagedDownloadAt"/)
+SoftwarePage.methods.askUpdate.call(returnToStable)
+assert.equal(returnToStable.dialog.action, 'update')
+assert.equal(returnToStable.dialog.branch, 'stable')
+assert.equal(returnToStable.dialog.label, 'Switch & restart')
+returnToStable.data.updater.finalizedUpdateReady = false
+assert.equal(SoftwarePage.computed.updateAvailable.call(returnToStable), false)
+assert.equal(returnToStable.branchChanging, true, 'a different branch can be installed even if there are no updates on the current branch')
+assert.equal(SoftwarePage.computed.canUpdate.call(returnToStable), true)
+
+const manualRestart = { dialog: null, actionDisabled: false, restartState: "", restartError: "",
+  restartDevice: SoftwarePage.methods.restartDevice }
+const originalFetch = globalThis.fetch
+const restartRequests = []
+try {
+  globalThis.fetch = async (url, options) => {
+    restartRequests.push([url, JSON.parse(options.body)])
+    return response({ restartRequested: true })
+  }
+  SoftwarePage.methods.askRestart.call(manualRestart)
+  assert.match(manualRestart.dialog.message, /update.*may install/)
+  SoftwarePage.methods.closeDialog.call(manualRestart)
+  assert.deepEqual(restartRequests, [])
+  SoftwarePage.methods.askRestart.call(manualRestart)
+  await SoftwarePage.methods.confirmDialog.call(manualRestart)
+  assert.deepEqual(restartRequests, [["./api/software/action", { action: "restart", confirmed: true }]])
+  assert.equal(manualRestart.restartState, "requested")
+} finally {
+  globalThis.fetch = originalFetch
+}
+
 const automatic = fixture()
 automatic.feed.start()
 await automatic.reply(0, snapshot({ operations: { ...operations, canFastUpdate: true } }))
@@ -658,7 +845,7 @@ for (const [status, payload, unauthorized] of [
   f.feed.action('update', 'Dom')
   await f.reply(1, payload, status)
   assert.equal(f.unauthorized, Number(unauthorized))
-  if (!unauthorized) assert.equal(f.states.at(-1).error, payload.error)
+  if (!unauthorized) assert.equal(f.states.at(-1).error, payload.error === "Updater status is unavailable" ? "" : payload.error)
   f.feed.stop()
 }
 console.log('Software status and tunnel-envelope regressions passed')
@@ -748,6 +935,13 @@ await SoftwarePage.methods.onPrimaryBranchChange.call(branchLayout)
 assert.equal(branchLayout.draftBranch, '')
 assert.deepEqual(branchLayout.calls, [], 'opening Other does not refresh metadata without a branch')
 assert.deepEqual(branchLayout.otherBranches.map(branch => branch.name), ['beta'])
+const unpublishedBranch = page('feature/local', ['stable', 'testing', 'beta'], 'feature/local')
+unpublishedBranch.operations.branchChoices = {primary:[{name:'stable'},{name:'testing'}],other:['beta']}
+SoftwarePage.methods.syncDraftBranch.call(unpublishedBranch, 'feature/local')
+assert.equal(unpublishedBranch.primaryChoice, 'other:')
+assert.equal(unpublishedBranch.draftBranch, 'feature/local')
+assert.deepEqual(unpublishedBranch.otherBranches, [{name:'beta',available:true},{name:'feature/local',available:false}],
+  'the current unpublished branch remains in the list so its selected value can be displayed')
 const pendingChannels = page('Dom', ['Dom', 'StarPilot', 'dev'])
 SoftwarePage.methods.syncDraftBranch.call(pendingChannels, 'Dom')
 assert.deepEqual(pendingChannels.primaryBranches, ['StarPilot', 'Dom'])
@@ -756,7 +950,7 @@ assert.deepEqual(pendingChannels.otherBranches.map(branch => branch.name), ['dev
 const legacyChannels = page('Dom', ['Dom', 'StarPilot', 'dev', 'testing', 'stable'])
 SoftwarePage.methods.syncDraftBranch.call(legacyChannels, 'Dom')
 assert.equal(legacyChannels.primaryChoice, 'other:')
-assert.deepEqual(legacyChannels.otherBranches.map(branch => branch.name), ['Dom', 'StarPilot', 'dev'])
+assert.deepEqual(legacyChannels.otherBranches.map(branch => branch.name), ['dev', 'Dom', 'StarPilot'])
 branchLayout.draftBranch = 'beta'
 await branchLayout.changeBranch()
 assert.deepEqual(branchLayout.calls, ['beta'])
@@ -776,22 +970,11 @@ assert.doesNotMatch(SoftwarePage.template, /<p v-if="primaryBranchHelp"/)
 assert.match(SoftwarePage.template, /DriveStatePanel offroad-only :lockout="operations\?\.parked === false"/)
 
 
-const installPreferences = fixture()
-const installOptions = {...operations, canConfigure:true, automaticInstalls:false, restartSchedule:'0 0 * * *',
-  installPreferenceRevision:'0'.repeat(32),restartTimezone:'UTC'}
-assert.ok(validSoftwareSnapshot(snapshot({operations:installOptions})))
-assert.equal(validSoftwareSnapshot(snapshot({operations:{...installOptions,automaticInstalls:'yes'}})),false)
-installPreferences.feed.start()
-await installPreferences.reply(0,snapshot({operations:installOptions}))
-installPreferences.feed.configureInstallPreferences(true,' 0  0 * * * ','Asia/Tokyo')
-assert.deepEqual(JSON.parse(installPreferences.requests[1].options.body),{action:'install-preferences',automaticInstalls:true,
-  restartSchedule:'0 0 * * *',expectedRevision:'0'.repeat(32),restartTimezone:'Asia/Tokyo'})
-await installPreferences.reply(1,snapshot({operations:{...installOptions,automaticInstalls:true,installPreferenceRevision:'a'.repeat(32)}}))
-assert.equal(installPreferences.feed.installBaseline,null,'enabling the schedule does not install immediately')
-installPreferences.feed.stop()
-assert.match(SoftwarePage.template,/Install updates automatically/)
-assert.match(SoftwarePage.template,/Automatic restart schedule/)
-assert.deepEqual(SoftwarePage.data().restartCronFields,['0','0','*','*','*'])
+assert.doesNotMatch(SoftwarePage.template,/Restart automatically to apply updates|Automatic restart schedule/)
+assert.equal(SoftwarePage.methods.configureAutomaticInstalls,undefined)
+assert.equal(SoftwarePage.methods.saveRestartSchedule,undefined)
+assert.match(SoftwarePage.template,/switchRow\('Automatic updates', operations.automaticDownloads, 'Download and install while parked\. Restarts automatically\.'/)
+assert.match(SoftwarePage.template,/>Download only<\/button>/)
 
 const previousTimezone = process.env.TZ
 try {
@@ -802,15 +985,16 @@ try {
   if (previousTimezone === undefined) delete process.env.TZ
   else process.env.TZ = previousTimezone
 }
-assert.match(SoftwarePage.template, /is ready for install\. Click Update when ready\./)
-assert.match(SoftwarePage.template, /Auto install will run at/)
+assert.match(SoftwarePage.template, /is saved for offline installation\. Select it below to install\./)
+assert.deepEqual(softwareProgress({...updater, state: "downloading..."},
+  {progress: {stage: "agnos", detail: "Downloading and writing AGNOS system", percent: 37}}),
+  {active: true, failed: false, percent: 37, label: "Downloading and installing AGNOS", detail: "Downloading and writing AGNOS system"})
 
-assert.match(SoftwarePage.template, /reported\(operations.nextRestartAt\)/)
-
-assert.ok(SoftwarePage.computed.restartTimezones.call({restartTimezone:'Asia/Tokyo',operations:{restartTimezone:'UTC'}}).includes('Asia/Tokyo'))
-assert.equal(SoftwarePage.computed.restartScheduleChanged.call({restartCronFields:['0','0','*','*','*'],restartTimezone:'Asia/Tokyo',
-  operations:{restartSchedule:'0 0 * * *',restartTimezone:'UTC'}}),true)
-let toggleSettings
-SoftwarePage.methods.configureAutomaticInstalls.call({operations:{restartSchedule:'0 0 * * *',restartTimezone:'UTC'},restartTimezone:'Asia/Tokyo',
-  feed:{configureInstallPreferences:(...args)=>{toggleSettings=args}}},true)
-assert.deepEqual(toggleSettings,[true,'0 0 * * *','UTC'],'toggle preserves the saved timezone')
+const automaticPreparation = []
+const automaticUpdate = fixture(true, () => {}, baseline => automaticPreparation.push(baseline))
+automaticUpdate.feed.start()
+await automaticUpdate.reply(0,snapshot({operations:{...operations,progress:{stage:'rebooting',detail:'Restarting',percent:null},
+  request:request('download','complete','Dom')}}))
+assert.equal(automaticUpdate.feed.installBaseline.action,'download')
+assert.equal(automaticPreparation.length,1)
+automaticUpdate.feed.stop()

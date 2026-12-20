@@ -3,6 +3,7 @@
 import base64
 import json
 import hashlib
+import os
 
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.longitudinal.profile_document import (
@@ -29,7 +30,8 @@ def retire_settings(params):
   issues = []
   smoothing_migrated, readable = read_saved(params, "HighwaySmoothingZeroDefaultApplied", 8)
   if readable and smoothing_migrated is None:
-    params.put("HighwaySmoothingLevel", 10.0, block=True)
+    if os.path.lexists(params.get_param_path("HighwaySmoothingLevel")):
+      params.put("HighwaySmoothingLevel", 10.0, block=True)
     params.put_bool("HighwaySmoothingDefaultApplied", True, block=True)
     params.put_bool("HighwaySmoothingZeroDefaultApplied", True, block=True)
   elif not readable or smoothing_migrated != b"1":
@@ -75,8 +77,8 @@ def retire_settings(params):
   try:
     state = json.loads(state_raw) if state_readable and state_raw is not None else {"version": 1, "completed": []}
     state_valid = (isinstance(state, dict) and set(state) == {"version", "completed"} and state["version"] == 1 and
-                   isinstance(state["completed"], list) and len(state["completed"]) <= 3 and
-                   all(group in ("cruise", "profiles", "display") for group in state["completed"]))
+                   isinstance(state["completed"], list) and len(state["completed"]) <= 4 and
+                   all(group in ("cruise", "profiles", "display", "driving_mode") for group in state["completed"]))
   except (ValueError, UnicodeError):
     state, state_valid = {"version": 1, "completed": []}, False
   if not state_readable or not state_valid:
@@ -96,8 +98,11 @@ def retire_settings(params):
     if not readable or master not in (None, b"0", b"1"):
       archive("QOLLongitudinal", master, "Invalid cruise switch; inactive cruise features restored to defaults", readable)
     if master != b"1":
-      for key in ("ForceStops", "ReverseCruise"):
-        params.put_bool(key, False, block=True)
+      fresh_install = (readable and master is None and not os.path.lexists(params.get_param_path("Version")) and
+                       not os.path.lexists(params.get_param_path("ForceStops")))
+      if not fresh_install:
+        params.put_bool("ForceStops", False, block=True)
+      params.put_bool("ReverseCruise", False, block=True)
       for key, value in (("CustomCruise", 1.0), ("CustomCruiseLong", 5.0)):
         params.put(key, value, block=True)
     params.remove("QOLLongitudinal")
@@ -137,8 +142,41 @@ def retire_settings(params):
   if "display" not in completed:
     if _retire_display_switches(params, issues):
       finish("display")
+  if "driving_mode" not in completed and _retire_driving_modes(params, issues):
+    finish("driving_mode")
   params.remove("AdvancedLateralTune")
   return tuple(issues)
+
+
+def _retire_driving_modes(params, issues):
+  from dataclasses import replace
+
+  from openpilot.starpilot.conditional_mode.actions import commit_mode
+  from openpilot.starpilot.conditional_mode.policy import ModeChoice
+  from openpilot.starpilot.conditional_mode.preferences import (
+    PreferenceError, SavedPreferences, decode_preferences, encode_preferences,
+  )
+  from openpilot.starpilot.conditional_mode.runtime_settings import read_mode_sources
+
+  (raw, readable), (baseline, baseline_readable), (safe, safe_readable) = read_mode_sources(params, wait=True)
+  units, units_readable = read_saved(params, "IsMetric", 8)
+  if not (readable and baseline_readable and safe_readable and units_readable):
+    issues.append("Driving mode sources unavailable; preserving saved values")
+    return False
+  try:
+    saved = SavedPreferences() if raw is None else decode_preferences(raw)
+  except PreferenceError:
+    issues.append("Invalid legacy mode document retained")
+    return False
+  if saved.mode is ModeChoice.STOCK and baseline == b"1":
+    return True
+  # Keep the original stop-light choices and the shared wheel settings source.
+  document = encode_preferences(replace(saved, mode=ModeChoice.STOCK))
+  result = commit_mode(params, document, b"1", expected=raw, expected_baseline=baseline,
+                       expected_units=units, expected_safe=safe, authorized=lambda: True)
+  if not result.verified:
+    issues.append("Could not verify End to End setup; retrying on startup")
+  return result.verified
 
 
 def _retire_display_switches(params, issues):

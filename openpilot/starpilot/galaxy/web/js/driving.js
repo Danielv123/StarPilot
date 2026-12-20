@@ -1,8 +1,8 @@
+import { WikiHelp } from './wiki-help.js'
 import { GxState } from "./state.js"
 import { MenuTile } from "./menu-tile.js"
 export const DRIVING_PAGES = Object.freeze({
   aol: "aol",
-  conditional: "conditional",
   curve: "curve",
   slc: "slc",
   torque: "torque",
@@ -20,7 +20,6 @@ export const DRIVING_GROUPS = Object.freeze([
     { page: "torque", title: "Torque tuning", detail: "Saved steering tune and vehicle-source selection" },
   ] },
   { title: "Speed & longitudinal", items: [
-    { page: "conditional", title: "Driving Modes", detail: "Automatic, Chill and Experimental" },
     { page: "curve", title: "Curve Speed Controller", detail: "Saved curve-speed choices" },
     { page: "slc", title: "Speed Limit Controller", detail: "Dashboard and qualified vision source choices" },
     { page: "profiles", title: "Longitudinal profiles", detail: "Saved acceleration, braking, and following profiles" },
@@ -34,13 +33,13 @@ export function drivingPage(path) {
 }
 
 export const DrivingPage = {
-  components: { GxState, MenuTile },
+  components: { WikiHelp, GxState, MenuTile },
   props: { mode: { type: String, required: true }, go: { type: Function, required: true } },
   data: () => ({ groups: DRIVING_GROUPS }),
   template: `
     <section class="gx-driving" aria-label="Driving features">
       <header class="gx-settings__header gx-page-header"><div><h2>Driving Settings</h2>
-        <p>Choose how StarPilot steers and controls speed.</p></div></header>
+        <p>Choose how StarPilot steers and controls speed.</p></div><WikiHelp /></header>
       <GxState v-if="mode !== 'local'">Local driving settings are unavailable in preview.</GxState>
       <template v-else>
         <section v-for="group in groups" :key="group.title" class="gx-driving__group">

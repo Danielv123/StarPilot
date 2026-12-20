@@ -10,7 +10,7 @@ from openpilot.starpilot.longitudinal.profile_runtime import read_settings, read
 from openpilot.starpilot.longitudinal.upstream.planner import LongitudinalPlanner as StockPlanner
 from openpilot.starpilot.longitudinal.tests.test_profile_runtime import FrameSM
 from openpilot.starpilot.longitudinal.tests.test_cruise_ceiling import messages
-from openpilot.starpilot.conditional_mode.planner_host import selected_follow_time
+from openpilot.starpilot.longitudinal.profile_runtime import selected_follow_time
 from openpilot.starpilot.longitudinal.lead_approach import LeadApproach, LeadApproachKey, ApproachFrame
 
 
@@ -18,7 +18,7 @@ def test_registered_half_second_follow_reaches_mpc_and_resets_to_stock_owner(tmp
   params = Params(str(tmp_path))
   params.put_bool('CustomPersonalities', True, block=True)
   params.put('TrafficFollow', .5, block=True)
-  params.put('RelaxedFollow', .5, block=True)
+  params.put('AggressiveFollow', .5, block=True)
   settings = read_traffic_settings(params)
   assert settings.valid
   cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)

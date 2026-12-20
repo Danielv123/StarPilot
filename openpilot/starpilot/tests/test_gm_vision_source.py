@@ -160,6 +160,7 @@ class TestGmVisionSource(unittest.TestCase):
             assert_cap(repeated, 55, sm, driver_set)
             if confirmation:
               self.assertEqual(repeated.result.state.acceptance.accepted, approved)
+              assert repeated.result.acceptance is not None
               self.assertIsNone(repeated.result.acceptance.history_write)
             evidence.speedMps = next_mph * .44704
             evidence.episode += 1
@@ -172,6 +173,7 @@ class TestGmVisionSource(unittest.TestCase):
             accepted_mph = 55 if confirmation else next_mph
             self.assertAlmostEqual(changed.message.slcState.acceptedSpeedLimit, accepted_mph * .44704, places=4)
             assert_cap(changed, accepted_mph, sm, driver_set)
+            assert changed.result.acceptance is not None
             self.assertEqual(changed.result.acceptance.policy, runtime.settings.acceptance)
             sm.data['carControl'].longActive = False
             sm.advance(5_080_000_000)
@@ -219,7 +221,7 @@ class TestGmVisionSource(unittest.TestCase):
       state = owner.snapshot('slc', parked=True, system_long=False, lateral_context=True, metric=False)
       row = next(row for row in state.rows if row.key == 'SLCPriority1')
       self.assertTrue(row.available)
-      self.assertEqual(row.reason, 'Use this source first; try the secondary source when it is unavailable')
+      self.assertEqual(row.reason, "SLC uses the newest limit. This source wins ties.")
       request = row_change(row)
       assert request is not None
       self.assertTrue(owner.apply(request))

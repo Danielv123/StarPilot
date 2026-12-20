@@ -1,18 +1,23 @@
 """Versioned conditional-mode proposals carried by the sole planner publisher."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import hashlib
 import re
 import secrets
 
 from openpilot.cereal import messaging
-from openpilot.starpilot.conditional_mode.host import HostProposal
 from openpilot.starpilot.conditional_mode.policy import ModeChoice
 from openpilot.starpilot.conditional_mode.runtime_settings import (
   DocumentState,
   SafeModeState,
   SettingsSnapshot,
 )
+
+if TYPE_CHECKING:
+  from openpilot.starpilot.conditional_mode.host import HostProposal
 
 
 # Proposals reach selfdrived 30-70 ms after observation; 100 ms expired most before their successor arrived.
@@ -78,7 +83,8 @@ class StatusPublisher:
     self.sequence += 1
     fingerprint = settings_fingerprint(snapshot)
     decision = proposal.decision
-    authority = proposal.projected.authority if proposal.projected is not None else None
+    projected = proposal.projected
+    authority = projected.authority if projected is not None else None
     permitted = (
       fingerprint is not None
       and proposal.status == 'proposed'
@@ -95,7 +101,7 @@ class StatusPublisher:
       and type(proposal.override_experimental) is bool
       and proposal.override_experimental == decision.requested_experimental
       and (proposal.choice in (ModeChoice.CEM, ModeChoice.CCM) or
-           proposal.choice is ModeChoice.STOCK and proposal.projected.scene.committed_stop is True and
+           proposal.choice is ModeChoice.STOCK and projected is not None and projected.scene.committed_stop is True and
            decision.reason.value == 'cem_stop' and proposal.override_experimental is True)
     )
     event.slcState.conditionalMode = {
@@ -115,6 +121,7 @@ class StatusPublisher:
       'status': proposal.status,
       'reason': decision.reason.value if decision is not None else '',
       'statusCode': decision.status_code if decision is not None else 0,
+      'perceivedStop': proposal.projected is not None and proposal.projected.perceived_stop is True,
     }
     return event
 

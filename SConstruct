@@ -22,6 +22,7 @@ SetOption('num_jobs', max(1, int(os.cpu_count()/(1 if "CI" in os.environ else 2)
 
 AddOption('--ccflags', action='store', type='string', default='', help='pass arbitrary flags over the command line')
 AddOption('--verbose', action='store_true', default=False, help='show full build commands')
+AddOption('--installers', action='store_true', default=False, help='build device installers')
 release = os.path.exists(File('#git_src_commit').abspath)  # written by release packaging
 AddOption('--minimal',
           action='store_false',
@@ -319,6 +320,7 @@ SConscript([
 if arch == "comma_arm64":
   SConscript(['openpilot/system/camerad/SConscript'])
   SConscript(['openpilot/starpilot/system/starport/SConscript'])
+  SConscript(['openpilot/starpilot/spot_monitor/SConscript'])
 
 # Build selfdrive
 SConscript([

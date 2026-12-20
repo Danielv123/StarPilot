@@ -1,10 +1,25 @@
-#pragma once
+#ifndef SAFETY_MODES_VOLKSWAGEN_MQB_H
+#define SAFETY_MODES_VOLKSWAGEN_MQB_H
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/volkswagen_common.h"
 #include "opendbc/safety/modes/volkswagen_stock_aol.h"
 
-static safety_config volkswagen_mqb_init(uint16_t param) {
+#ifdef ALLOW_DEBUG
+static bool vw_mqb_isolate_engagement = false;
+#endif
+
+static safety_config volkswagen_mqb_init(uint16_t requested_param) {
+  uint16_t param = requested_param;
+#ifdef ALLOW_DEBUG
+  // Only the gateway flag changes forwarding. Use the original authority checks for each transmission.
+  vw_mqb_isolate_engagement = (((unsigned int)alternative_experience == 0U) && (param == 0x41U)) ||
+                              (((unsigned int)alternative_experience == 32U) &&
+                               ((param == 0x49U) || (param == 0x59U) || (param == 0x69U)));
+  if (vw_mqb_isolate_engagement) {
+    param &= 0xFFBFU;
+  }
+#endif
   // Transmit of GRA_ACC_01 is allowed on bus 0 and 2 to keep compatibility with gateway and camera integration
   // MSG_LH_EPS_03: openpilot needs to replace apparent driver steering input torque to pacify VW Emergency Assist
   static CanMsg VOLKSWAGEN_MQB_STOCK_TX_MSGS[] = {
@@ -138,7 +153,11 @@ static void volkswagen_mqb_rx_hook(const CANPacket_t *msg) {
       bool set_button = GET_BIT(msg, 16U);
       bool resume_button = GET_BIT(msg, 19U);
       if ((volkswagen_set_button_prev && !set_button) || (volkswagen_resume_button_prev && !resume_button)) {
-        controls_allowed = acc_main_on;
+        if (acc_main_on) {
+          enter_controls();
+        } else {
+          controls_allowed = false;
+        }
       }
       volkswagen_set_button_prev = set_button;
       volkswagen_resume_button_prev = resume_button;
@@ -234,9 +253,28 @@ static bool volkswagen_mqb_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // The stock camera retains the HUD until an openpilot HCA command owns steering.
+  if ((msg->addr == MSG_LDW_02) && vw_aol_enabled && !vw_aol_steering_owned()) {
+    tx = false;
+  }
+
   vw_aol_tx_commit(msg, tx && !relay_malfunction);
   return tx;
 }
+
+#ifdef ALLOW_DEBUG
+static void volkswagen_mqb_forward_output(const CANPacket_t *msg, CANPacket_t *output, bool *replaced) {
+  // Only the radar-side copy changes. RX and the host see the original driver buttons.
+  if (vw_mqb_isolate_engagement && volkswagen_longitudinal && msg_matches(msg, MSG_GRA_ACC_01, 0U, 8U) &&
+      !msg->fd && !msg->extended && ((msg->data[2] & 0x09U) != 0U) &&
+      (volkswagen_mxb_get_checksum(msg) == volkswagen_mxb_compute_crc(msg))) {
+    *output = *msg;
+    output->data[2] &= 0xF6U;
+    output->data[0] = (uint8_t)volkswagen_mxb_compute_crc(output);
+    *replaced = true;
+  }
+}
+#endif
 
 const safety_hooks volkswagen_mqb_hooks = {
   .init = volkswagen_mqb_init,
@@ -244,7 +282,12 @@ const safety_hooks volkswagen_mqb_hooks = {
   .tx = volkswagen_mqb_tx_hook,
   .optional_rx = vw_aol_optional_rx,
   .fwd = vw_aol_fwd,
+#ifdef ALLOW_DEBUG
+  .fwd_output = volkswagen_mqb_forward_output,
+#endif
   .get_counter = volkswagen_mxb_get_counter,
   .get_checksum = volkswagen_mxb_get_checksum,
   .compute_checksum = volkswagen_mxb_compute_crc,
 };
+
+#endif  // SAFETY_MODES_VOLKSWAGEN_MQB_H

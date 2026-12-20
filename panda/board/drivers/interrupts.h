@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_DRIVERS_INTERRUPTS_H
+#define BOARD_DRIVERS_INTERRUPTS_H
 
 #include "board/drivers/drivers.h"
 
@@ -61,7 +62,7 @@ void handle_interrupt(IRQn_Type irq_type){
   static uint32_t last_time = 0U;
   ENTER_CRITICAL();
   if (interrupt_depth == 0U) {
-    uint32_t time = microsecond_timer_get();
+    uint32_t time = board_microsecond_timer_get();
     idle_time += get_ts_elapsed(time, last_time);
     last_time = time;
   }
@@ -79,7 +80,7 @@ void handle_interrupt(IRQn_Type irq_type){
   ENTER_CRITICAL();
   interrupt_depth -= 1U;
   if (interrupt_depth == 0U) {
-    uint32_t time = microsecond_timer_get();
+    uint32_t time = board_microsecond_timer_get();
     busy_time += get_ts_elapsed(time, last_time);
     last_time = time;
   }
@@ -151,3 +152,5 @@ void init_interrupts(bool check_rate_limit){
   // Init interrupt timer for a 1s interval
   interrupt_timer_init();
 }
+
+#endif  // BOARD_DRIVERS_INTERRUPTS_H

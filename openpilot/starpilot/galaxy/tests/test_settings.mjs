@@ -11,7 +11,7 @@ function fixture() {
   let nextTimer = 0
   let unauthorized = 0
   const feed = new SettingsFeed({ publish: (state) => states.push(state), unauthorized: () => { unauthorized++ },
-    later: (fn, ms) => { assert.ok([1500, 3000, 4000].includes(ms)); const id = ++nextTimer; timers.set(id, { fn, ms }); return id },
+    later: (fn, ms) => { assert.ok([1500, 3000, 4000, 5000, 10000, 15000].includes(ms)); const id = ++nextTimer; timers.set(id, { fn, ms }); return id },
     cancelTimer: (id) => timers.delete(id),
     fetcher: (url, options) => new Promise((resolve) => requests.push({ url, options, resolve })) })
   async function reply(index, body, status = 200) { requests[index].resolve(response(body, status)); await flush() }
@@ -23,7 +23,7 @@ function fixture() {
     fn()
   }
   function firePoll() {
-    const entry = [...timers.entries()].find(([, timer]) => timer.ms === 1500)
+    const entry = [...timers.entries()].find(([, timer]) => [1500, 5000, 10000, 15000].includes(timer.ms))
     assert.ok(entry)
     timers.delete(entry[0]); entry[1].fn()
   }
@@ -33,6 +33,31 @@ function fixture() {
 const lane = { page: "lane", title: "Lane Centering", subtitle: "Saved preference", parked: true, view: "opaque-view",
   rows: [{ revision: "row-1", label: "Enable Lane Centering", value: "Off", available: true, action: true, page: "", confirm: false,
     choices: ["Off", "On"], step: 0, repairValue: "" }] }
+
+// Returning to a visited page renders it immediately, but its old view cannot be edited
+// until the server has supplied a fresh snapshot.
+{
+  const cache = new Map(), requests = [], states = []
+  const feed = new SettingsFeed({ cache, publish: state => states.push(state), later: () => 1, cancelTimer: () => {},
+    fetcher: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })) })
+  feed.start('hub')
+  requests[0].resolve(response({ ...lane, page: 'hub' })); await flush()
+  feed.load('lane')
+  requests[1].resolve(response(lane)); await flush()
+  feed.load('hub')
+  assert.equal(states.at(-1).status, 'refreshing')
+  assert.equal(states.at(-1).data.page, 'hub')
+  await feed.preview(0, 1)
+  assert.equal(requests.length, 3)
+  requests[2].resolve(response({ ...lane, page: 'hub', view: 'fresh' })); await flush()
+  assert.equal(states.at(-1).data.view, 'fresh')
+  feed.stop()
+  feed.start('lane')
+  assert.equal(states.at(-1).data.page, 'lane')
+  assert.equal(states.at(-1).status, 'refreshing')
+  requests[3].resolve(response(lane)); await flush()
+  feed.stop()
+}
 
 const normal = fixture()
 normal.feed.start()
@@ -54,7 +79,7 @@ assert.equal(normal.requests.length, 4)
 assert.equal(normal.feed.page, "lane")
 assert.deepEqual(JSON.parse(normal.requests[3].options.body), { intent: "opaque-intent", confirmed: true, page: "lane" })
 await normal.reply(3, { saved: true })
-assert.equal(normal.requests[4].url, "./api/settings/pages/lane")
+assert.equal(normal.requests[4].url, "./api/settings/pages/lane?view=opaque-view")
 await normal.reply(4, { ...lane, view: "refreshed-view", rows: [{ ...lane.rows[0], value: "On" }] })
 assert.equal(normal.states.at(-1).data.rows[0].value, "On")
 
@@ -152,24 +177,34 @@ assert.match(SettingsPage.template, /:initial-panel="state\.layoutPanel" @target
 assert.doesNotMatch(SettingsPage.template, /Use Colors &amp; Layout to arrange widgets and change colors/)
 assert.match(SettingsPage.template, /Configure lane-change assistance, signal timing, steering pace and following gap\./)
 assert.match(SettingsPage.template, /Adjust acceleration, braking and following for each driving personality\./)
-assert.match(SettingsPage.template, /Tune low-speed following and jerk, blending toward Relaxed at higher speeds\./)
+assert.match(SettingsPage.template, /Tune low-speed following and jerk, blending toward Aggressive at higher speeds\./)
 const app = (await import('node:fs')).readFileSync(new URL('../web/js/app.js', import.meta.url), 'utf8')
 assert.match(app, /:initial-panel="route\.path === '\/appearance' \? 'display' : 'widgets'"/)
-const filtered = SettingsPage.computed.visibleRows.call({ state: { query: "lane", data: { rows: [
+const pageRows = SettingsPage.computed.visibleRows.call({ state: { data: { rows: [
   { label: "SLC", value: "Off", reason: "" }, { label: "Lane Centering", value: "On", reason: "" },
 ] } } })
-assert.deepEqual(filtered.map(({ index }) => index), [1]) // Filter keeps the original owner row index.
+assert.deepEqual(pageRows.map(({ index }) => index), [0, 1]) // Keep the original owner row indices.
 
 const developerRows = [{ label: "Use VOACC", value: "Off", reason: "" }, { label: "StarPort", value: "", reason: "", heading: true },
   { label: "Stay on Wi-Fi", value: "On", reason: "" }, { label: "Allow H.265 video", value: "Off", reason: "" }]
-const cardsFor = (query) => {
-  const view = { state: { query, data: { rows: developerRows } }, initialPage: "developer", activeSection: {} }
+const cardsFor = () => {
+  const view = { state: { data: { rows: developerRows } }, initialPage: "developer", activeSection: {} }
   view.visibleRows = SettingsPage.computed.visibleRows.call(view)
   return SettingsPage.computed.rowCards.call(view).map(({ title, entries }) => [title, entries.map(({ index }) => index)])
 }
-assert.deepEqual(cardsFor(""), [["", [0]], ["StarPort", [2, 3]]], "a heading row starts its own card")
-assert.deepEqual(cardsFor("h.265"), [["", []], ["StarPort", [3]]], "search keeps a row in its card when the heading is filtered out")
-assert.deepEqual(cardsFor("voacc"), [["", [0]]], "an emptied card is not shown")
+assert.deepEqual(cardsFor(), [["", [0]], ["StarPort", [2, 3]]], "a heading row starts its own card")
+
+// Every Tesla control sits under a heading, so Wheel Controls has no empty first card there. Other pages keep theirs.
+const headedCards = (page, control) => {
+  const rows = [{ id: "heading:tesla_assign_wheel", label: "Right Scroll Wheel", value: "", reason: "How these work.", heading: true },
+    { id: control, label: "Nudge left", value: "Unassigned", reason: "" }]
+  const view = { state: { data: { page, rows } }, initialPage: "hub", activeSection: {} }
+  view.visibleRows = SettingsPage.computed.visibleRows.call(view)
+  return SettingsPage.computed.rowCards.call(view).map(({ title, desc }) => [title, desc || ""])
+}
+assert.deepEqual(headedCards("wheel", "tesla_input:right_wheel_left"), [["Right Scroll Wheel", "How these work."]])
+assert.deepEqual(headedCards("wheel", "wheel:distance"), [["", ""], ["Right Scroll Wheel", "How these work."]])
+assert.deepEqual(headedCards("vehicle", "tesla_input:right_wheel_left").length, 2)
 
 const experimentRows = [{ label: "Stay on Wi-Fi", value: "On", reason: "" }, { key: "heading:experiments", label: "Specific car experiments", value: "", reason: "", heading: true, collapsed: true },
   { label: "Try experimental fixes", value: "Off", reason: "" }]
@@ -180,7 +215,6 @@ const experimentCards = (state) => {
 }
 assert.deepEqual(experimentCards({ openCards: [] }), [["", true], ["Specific car experiments", false]], "a collapsible group starts closed")
 assert.deepEqual(experimentCards({ openCards: ["heading:experiments"] }), [["", true], ["Specific car experiments", true]])
-assert.deepEqual(experimentCards({ openCards: [], query: "experimental" }).at(-1), ["Specific car experiments", true], "searching opens a matching group")
 const toggled = { state: { openCards: [] } }
 SettingsPage.methods.toggleCard.call(toggled, "heading:experiments")
 assert.deepEqual(toggled.state.openCards, ["heading:experiments"])
@@ -213,7 +247,7 @@ await manual.reply(2, { intent: "persist-once", question: "Clear old choice and 
 assert.equal(manual.states.at(-1).pending.proposed, "On")
 manual.feed.confirm()
 await manual.reply(3, { saved: true })
-assert.equal(manual.requests[4].url, "./api/settings/pages/conditional%2Fcem")
+assert.equal(manual.requests[4].url, "./api/settings/pages/conditional%2Fcem?view=opaque-view")
 await manual.reply(4, { ...lane, page: "conditional/cem", rows: [{ ...lane.rows[0],
   label: "Remember manual choice", value: "On" }] })
 assert.equal(manual.states.at(-1).data.rows[0].value, "On")
@@ -340,7 +374,7 @@ parkedRecovery.feed.start("lane")
 await parkedRecovery.reply(0, { ...lane, parked: false })
 assert.equal(parkedRecovery.timers.size, 1)
 parkedRecovery.firePoll()
-assert.equal(parkedRecovery.requests[1].url, "./api/settings/pages/lane")
+assert.equal(parkedRecovery.requests[1].url, "./api/settings/pages/lane?view=opaque-view")
 assert.equal(parkedRecovery.states.at(-1).status, "ready")
 assert.equal(parkedRecovery.states.at(-1).data.view, lane.view)
 await parkedRecovery.reply(1, { ...lane, view: "fresh-parked" })
@@ -424,9 +458,9 @@ assert(!sections.some(section => section.id === 'developer'))
 assert.equal(sections.at(-1).id, 'device')
 assert.equal(sections.at(-1).label, 'Device & System')
 assert(!sections.some(section => section.id === 'localization'))
-assert(sections.at(-1).pages.includes('localization'))
+assert(sections.find(section => section.id === 'device').pages.includes('localization'))
 assert(sections.find(section => section.id === 'device').pages.includes('starport_options'))
-assert(sections.find(section => section.id === 'longitudinal').pages.includes('driving_options'))
+assert(!sections.find(section => section.id === 'longitudinal').pages.includes('driving_options'))
 assert.match(SettingsPage.template, /state.data\?\.page === 'data'/)
 
 for (const subtitle of ["Off: Motion monitoring is disabled.", "Not armed: Battery is low or its charge cannot be checked.", "Not armed: The car is on or the device is shutting down."]) {
@@ -460,6 +494,17 @@ const vehicleSection = SettingsPage.computed.activeSection.call({
   sections: SETTINGS_SECTIONS, state: { developerOpen: false, data: { page: "vehicle" } },
 })
 assert.equal(vehicleSection.id, "vehicle", "Vehicle Settings belongs to the dedicated Toggles tab")
+for (const advancedMode of [false, true]) {
+  const noFingerprint = {
+    sections: SETTINGS_SECTIONS, activeSection: vehicleSection, vehicleSection: true, advancedMode,
+    state: { pageLevels: { vehicle: [] }, data: { page: "vehicle", levels: [], rows: [], vehicleIdentified: false } },
+    selectSection() { assert.fail("Vehicle selection must not navigate away") },
+    feed: { load() { assert.fail("Vehicle selection must not return to the hub") } },
+  }
+  noFingerprint.visibleSections = SettingsPage.computed.visibleSections.call(noFingerprint)
+  assert.ok(noFingerprint.visibleSections.includes(vehicleSection))
+  SettingsPage.methods.ensureVisibleSelection.call(noFingerprint)
+}
 const brakeRows = SettingsPage.computed.visibleRows.call({
   initialPage: "hub", activeSection: vehicleSection,
   state: { query: "", data: { page: "vehicle", rows: [
@@ -470,15 +515,117 @@ assert.equal(brakeRows[0].row.label, "Disengage AOL on Brake")
 
 // Browser settings cancel device polling and never require a device request.
 {
-  const { feed, requests, timers } = fixture()
+  const { feed, requests, timers, reply } = fixture()
   feed.active = true
-  await feed.load('browser_preferences')
+  const loading = feed.load('browser_preferences')
+  assert.equal(requests[0].url, './api/settings/mode')
+  await reply(0, { mode: 'simple' })
+  await loading
   assert.equal(feed.data.page, 'browser_preferences')
-  assert.equal(requests.length, 0)
+  assert.equal(requests.length, 1)
   feed.scheduleParkedRefresh()
   assert.equal(timers.size, 0)
-  const device = SETTINGS_SECTIONS.at(-1)
+  const device = SETTINGS_SECTIONS.find(section => section.id === "device")
   const rows = SettingsPage.computed.visibleRows.call({initialPage:'hub', activeSection:device, state:{query:'', data:{page:'hub',rows:[]}}})
-  assert.deepEqual(rows.map(({row})=>row.page), ['power','data','starport_options','browser_preferences','localization'])
+  assert.deepEqual(rows.map(({row})=>row.page), ['power','data','starport_options','browser_preferences','localization','developer'])
+  feed.stop()
+}
+
+
+for (const page of ["aggressive", "standard", "relaxed"]) {
+  const name = page[0].toUpperCase() + page.slice(1)
+  for (const preset of ["StarPilot Default", "Close", "Custom"]) {
+    const rows = [{ id: name + "Boost", label: "End to End Boost Strength" },
+      { id: name + "Follow" }, { id: name + "FollowHigh" }, { id: name + "JerkSpeed" },
+      { label: "Following", heading: true }, { id: "profile:" + page + ":following", value: preset }]
+    if (preset === "Custom") rows.push({ id: "profile:" + page + ":following:0" })
+    const view = { state: { data: { page, rows } }, initialPage: page, activeSection: {} }
+    view.visibleRows = SettingsPage.computed.visibleRows.call(view)
+    const cards = SettingsPage.computed.rowCards.call(view)
+    assert.deepEqual(cards.map(card => card.entries.map(entry => entry.index)),
+      [[0], preset === "StarPilot Default" ? [5, 1, 2] : preset === "Custom" ? [5, 6] : [5]])
+    assert.equal(cards[0].jerkLink, true)
+    view.state.jerkOpen = true
+    const [jerk] = SettingsPage.computed.rowCards.call(view)
+    assert.equal(jerk.title, "Jerk settings")
+    assert.deepEqual(jerk.entries.map(entry => entry.index), [3])
+    assert.equal(SettingsPage.methods.navigateBack.call(view), true)
+    assert.equal(view.state.jerkOpen, false)
+  }
+}
+
+// Returning to the settings tab refreshes immediately and removes the listener on stop.
+{
+  const listeners = new Map()
+  globalThis.document = { hidden: false, addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: name => listeners.delete(name) }
+  const { feed, requests, reply } = fixture()
+  const loading = feed.start('lane')
+  await reply(0, { page: 'lane', rows: [], view: 'a' })
+  await loading
+  document.hidden = true
+  listeners.get('visibilitychange')()
+  assert.equal(requests.length, 1)
+  document.hidden = false
+  listeners.get('visibilitychange')()
+  assert.equal(requests.length, 2)
+  feed.stop()
+  assert.equal(listeners.has('visibilitychange'), false)
+  delete globalThis.document
+}
+
+// A settings page other than the hub refreshes every 5 s, the motion monitor every 1.5 s, and a hidden page waits.
+{
+  const { feed, requests, timers, reply, firePoll } = fixture()
+  const delays = () => [...timers.values()].map(timer => timer.ms)
+  const loading = feed.start('lane')
+  await reply(0, { page: 'lane', title: 'Lane', rows: [], view: 'a' })
+  await loading
+  assert.deepEqual(delays(), [5000])
+  globalThis.document = { hidden: true }
+  firePoll()
+  assert.equal(requests.length, 1)
+  assert.deepEqual(delays(), [5000])
+  globalThis.document = { hidden: false }
+  firePoll()
+  assert.equal(requests.length, 2)
+  delete globalThis.document
+  feed.stop()
+  globalThis.__galaxyBluetooth = true
+  const second = fixture()
+  const slow = second.feed.start('lane')
+  await second.reply(0, { page: 'lane', title: 'Lane', rows: [], view: 'b' })
+  await slow
+  assert.deepEqual([...second.timers.values()].map(timer => timer.ms), [15000])
+  second.feed.stop()
+  delete globalThis.__galaxyBluetooth
+  const third = fixture()
+  const sentry = third.feed.start('sentry')
+  await third.reply(0, { page: 'sentry', title: 'Sentry', subtitle: 'Monitoring motion', rows: [], view: 'c' })
+  await sentry
+  assert.deepEqual([...third.timers.values()].map(timer => timer.ms), [1500])
+  third.feed.stop()
+}
+
+// A refresh names the held view, and an unchanged reply keeps the page already shown.
+{
+  const { feed, requests, states, reply, firePoll } = fixture()
+  const loading = feed.start('lane')
+  assert.equal(requests[0].url, './api/settings/pages/lane')
+  await reply(0, { page: 'lane', title: 'Lane', rows: [], view: 'a' })
+  await loading
+  const shown = feed.data
+  firePoll()
+  assert.equal(requests[1].url, './api/settings/pages/lane?view=a')
+  await reply(1, { page: 'lane', unchanged: true, view: 'a' })
+  assert.equal(feed.data, shown)
+  assert.equal(states.at(-1).status, 'ready')
+  assert.equal(states.at(-1).data, shown)
+  firePoll()
+  await reply(2, { page: 'lane', unchanged: true, view: 'other' })
+  assert.equal(feed.data, shown)
+  firePoll()
+  await reply(3, { page: 'lane', title: 'Lane', rows: [], view: 'b' })
+  assert.equal(feed.data.view, 'b')
   feed.stop()
 }

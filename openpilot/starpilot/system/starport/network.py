@@ -37,6 +37,7 @@ NM_SETTINGS_CONNECTION_IFACE = "org.freedesktop.NetworkManager.Settings.Connecti
 NM_IP4_CONFIG_IFACE = "org.freedesktop.NetworkManager.IP4Config"
 NM_WIRELESS_IFACE = "org.freedesktop.NetworkManager.Device.Wireless"
 NM_AP_IFACE = "org.freedesktop.NetworkManager.AccessPoint"
+NM_POWERSAVE_DISABLE = 2
 DEVICE_TYPE_WIFI = 2
 DEVICE_STATE_DISCONNECTED = 30
 DEVICE_STATE_PREPARE = 40
@@ -63,6 +64,10 @@ AUTOCONNECT_MARKER = DATA_DIR / "wifi_autoconnect_paused.json"
 REJOIN_MARKER = DATA_DIR / "wifi_rejoin.json"
 REJOIN_ATTEMPTS = 2
 DRIVE_JOIN_TIMEOUT_S = 20.0
+DRIVE_SCAN_WAIT_S = 5.0
+DRIVE_SCAN_EVERY_S = 45.0   # a forced scan takes the shared radio off the car's channel, so not on every check
+AP_FRESH_S = 20.0           # a network not heard in the latest scan has been driven away from
+FAILED_SKIP_S = 120.0       # a network that just refused a join is passed over for this long
 DEVICE_STATE_FAILED = 120
 
 
@@ -189,6 +194,7 @@ def connection_settings(credentials: WifiCredentials, interface: str, static_ip:
     "ssid": ("ay", credentials.ssid.encode("utf-8")),
     "mode": ("s", "infrastructure"),
     "hidden": ("b", True),  # projection networks are often hidden; harmless when broadcast
+    "powersave": ("u", NM_POWERSAVE_DISABLE),  # an idle link in power save misses the car's beacons and drops
   }
   if credentials.bssid:
     wireless["bssid"] = ("ay", bytes.fromhex(credentials.bssid.replace(":", "")))
@@ -240,6 +246,8 @@ class NetworkLease:
     self.endpoint_ip: Callable[[], str] = lambda: ""
     self.marker = AUTOCONNECT_MARKER
     self.rejoin_marker = REJOIN_MARKER
+    self._failed_at: dict[str, float] = {}
+    self._scanned_at = -DRIVE_SCAN_EVERY_S
     self._lock = threading.Lock()
 
   def _open(self) -> DBusRouter:
@@ -405,15 +413,21 @@ class NetworkLease:
           ip_config_since = 0.0
       time.sleep(0.25)
 
-  def _frequency(self, path: str) -> int:
+  def _access_point(self, path: str) -> str:
     access_point = self._get(path, NM_WIRELESS_IFACE, "ActiveAccessPoint")
-    return int(self._get(access_point, NM_AP_IFACE, "Frequency")) if access_point and access_point != "/" else 0
+    return access_point if access_point and access_point != "/" else ""
+
+  def _frequency(self, path: str) -> int:
+    access_point = self._access_point(path)
+    return int(self._get(access_point, NM_AP_IFACE, "Frequency")) if access_point else 0
 
   def _radio(self) -> dict:
     """Channels at join time; a car and home Wi-Fi on different channels share the radio's airtime."""
     radio = {}
     try:
       radio["freq"] = self._frequency(self.device_path)
+      if access_point := self._access_point(self.device_path):
+        radio["signal"] = int(self._get(access_point, NM_AP_IFACE, "Strength"))
       if self.dedicated:
         for path, name in self._wifi_devices():
           if name == "wlan0":
@@ -498,12 +512,15 @@ class NetworkLease:
       return True
 
   def drive_join(self, allowed: Callable[[str], bool], before: Callable[[], bool] = lambda: True,
-                 after: Callable[[], None] = lambda: None, timeout: float = DRIVE_JOIN_TIMEOUT_S) -> str:
+                 after: Callable[[], None] = lambda: None, timeout: float = DRIVE_JOIN_TIMEOUT_S,
+                 cancelled: Callable[[], bool] = lambda: False) -> str:
     """Join the best allowed saved network in range by hand while auto-join stays paused.
 
     Returns "connected" (already on a network), "none" (nothing to join), "joined" or "failed".
     """
     with self._lock:
+      if cancelled():
+        return "none"
       path = self.device_path or next((path for path, name in self._wifi_devices() if name == self.interface), "")
       if not path:
         return "none"
@@ -512,13 +529,24 @@ class NetworkLease:
         return "connected" if self._carrier() else "none"
       if state != DEVICE_STATE_DISCONNECTED:
         return "none"
+    self._scan(path, cancelled)
+    with self._lock:
+      if cancelled() or int(self._get(path, NM_DEVICE_IFACE, "State")) != DEVICE_STATE_DISCONNECTED:
+        return "none"
+      heard = self._heard(path)
+      now = time.monotonic()
+      self._failed_at = {key: at for key, at in self._failed_at.items() if now - at < FAILED_SKIP_S}
       candidates = []
       for connection in self._get(path, NM_DEVICE_IFACE, "AvailableConnections"):
-        profile = self._call(connection, NM_SETTINGS_CONNECTION_IFACE, "GetSettings")[0].get("connection", {})
-        values = {key: entry[1] for key, entry in profile.items()}
+        settings = self._call(connection, NM_SETTINGS_CONNECTION_IFACE, "GetSettings")[0]
+        values = {key: entry[1] for key, entry in settings.get("connection", {}).items()}
         if values.get("id") == CONNECTION_ID or not values.get("autoconnect", True) or not allowed(values.get("uuid", "")):
           continue
-        candidates.append((int(values.get("autoconnect-priority", 0)), int(values.get("timestamp", 0)), connection))
+        wireless = settings.get("802-11-wireless", {})
+        strength = heard.get(bytes(wireless["ssid"][1]), -1) if "ssid" in wireless else -1
+        if strength < 0 or connection in self._failed_at:
+          continue
+        candidates.append((int(values.get("autoconnect-priority", 0)), strength, connection))
       if not candidates:
         return "none"
       target = max(candidates)[2]
@@ -527,6 +555,8 @@ class NetworkLease:
       return "none"
     try:
       with self._lock:
+        if cancelled() or int(self._get(path, NM_DEVICE_IFACE, "State")) != DEVICE_STATE_DISCONNECTED:
+          return "none"
         self._call(NM_PATH, NM_IFACE, "ActivateConnection", "ooo", (target, path, "/"))
       deadline, started = time.monotonic() + timeout, False
       while time.monotonic() < deadline:
@@ -536,12 +566,15 @@ class NetworkLease:
         if state == DEVICE_STATE_ACTIVATED:
           return "joined"
         if state == DEVICE_STATE_FAILED or (started and state == DEVICE_STATE_DISCONNECTED):
+          self._failed_at[target] = time.monotonic()
           return "failed"  # refused, or stopped because the car link stalled
         if state >= DEVICE_STATE_PREPARE:
           started = True
+      self._failed_at[target] = time.monotonic()
       return "failed"
     except NetworkError as error:
       self.log("wifi_drive_join_failed", error=str(error))
+      self._failed_at[target] = time.monotonic()
       return "failed"
     finally:
       after()
@@ -551,6 +584,53 @@ class NetworkLease:
             self._set(path, NM_DEVICE_IFACE, "Autoconnect", "b", False)  # joining by hand turns auto-join back on
         except NetworkError as error:
           self.log("wifi_autoconnect_pause_failed", error=str(error))
+
+  def _scan(self, path: str, cancelled: Callable[[], bool] = lambda: False) -> None:
+    """Request a scan while auto-join is paused and wait briefly for completion."""
+    if time.monotonic() - self._scanned_at < DRIVE_SCAN_EVERY_S:
+      return
+    self._scanned_at = time.monotonic()
+    try:
+      with self._lock:
+        if cancelled():
+          return
+        before = int(self._get(path, NM_WIRELESS_IFACE, "LastScan"))
+        self._call(path, NM_WIRELESS_IFACE, "RequestScan", "a{sv}", ({},))
+    except NetworkError:
+      return  # already scanning, or scans refused; the access points heard so far still count
+    deadline = time.monotonic() + DRIVE_SCAN_WAIT_S
+    while time.monotonic() < deadline:
+      time.sleep(0.25)
+      try:
+        with self._lock:
+          if cancelled():
+            return
+          if int(self._get(path, NM_WIRELESS_IFACE, "LastScan")) != before:
+            return
+      except NetworkError:
+        return
+
+  def _heard(self, path: str) -> dict[bytes, int]:
+    """Strongest signal per network name among access points heard in the latest scan."""
+    try:
+      last_scan = int(self._get(path, NM_WIRELESS_IFACE, "LastScan")) / 1000
+    except NetworkError:
+      last_scan = -1
+    now = time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+    since = now - AP_FRESH_S
+    if 0 < now - last_scan <= DRIVE_SCAN_EVERY_S + DRIVE_SCAN_WAIT_S + 5:
+      since = min(since, last_scan - 5)  # between forced scans, what the last one heard still counts
+    heard: dict[bytes, int] = {}
+    for access_point in self._get(path, NM_WIRELESS_IFACE, "AccessPoints"):
+      try:
+        seen = int(self._get(access_point, NM_AP_IFACE, "LastSeen"))
+        if seen < 0 or seen < since:
+          continue
+        ssid = bytes(self._get(access_point, NM_AP_IFACE, "Ssid"))
+        heard[ssid] = max(heard.get(ssid, 0), int(self._get(access_point, NM_AP_IFACE, "Strength")))
+      except NetworkError:
+        continue
+    return heard
 
   def _remember_join(self) -> None:
     """Disconnect blocks the network being joined from autoconnecting; note it so it can be rejoined after the session."""
@@ -637,6 +717,14 @@ class NetworkLease:
           self.log("wifi_stale_profile_removed")
       except NetworkError:
         continue
+
+  def signal(self) -> int | None:
+    """Signal strength (0-100) of the joined network as NetworkManager last saw it."""
+    with self._lock:
+      if not self.device_path:
+        return None
+      access_point = self._access_point(self.device_path)
+      return int(self._get(access_point, NM_AP_IFACE, "Strength")) if access_point else None
 
   def still_connected(self) -> bool:
     with self._lock:

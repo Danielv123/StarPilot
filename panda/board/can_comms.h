@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_CAN_COMMS_H
+#define BOARD_CAN_COMMS_H
 
 /*
   CAN transactions to and from the host come in the form of
@@ -94,7 +95,7 @@ void comms_can_write(const uint8_t *data, uint32_t len) {
 
       // send out
       (void)memcpy((uint8_t*)&to_push, can_write_buffer.data, can_write_buffer.ptr);
-      can_send(&to_push, to_push.bus, false);
+      board_can_send(&to_push, to_push.bus, false);
 
       // reset overflow buffer
       can_write_buffer.ptr = 0U;
@@ -115,7 +116,7 @@ void comms_can_write(const uint8_t *data, uint32_t len) {
     if ((pos + pckt_len) <= len) {
       CANPacket_t to_push = {0};
       (void)memcpy((uint8_t*)&to_push, &data[pos], pckt_len);
-      can_send(&to_push, to_push.bus, false);
+      board_can_send(&to_push, to_push.bus, false);
       pos += pckt_len;
     } else {
       (void)memcpy(can_write_buffer.data, &data[pos], len - pos);
@@ -144,3 +145,5 @@ void refresh_can_tx_slots_available(void) {
     can_tx_comms_resume_spi();
   }
 }
+
+#endif  // BOARD_CAN_COMMS_H

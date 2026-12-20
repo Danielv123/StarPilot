@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_DRIVERS_DRIVERS_H
+#define BOARD_DRIVERS_DRIVERS_H
 
 #include "board/can.h"
 #include "board/health.h"
@@ -176,6 +177,7 @@ typedef struct {
 } timer_check_t;
 bool timer_check(timer_check_t *check, uint32_t *dt_out);
 void interrupt_timer_init(void);
+uint32_t board_microsecond_timer_get(void);
 uint32_t microsecond_timer_get(void);
 
 extern interrupt interrupts[NUM_INTERRUPTS];
@@ -259,3 +261,5 @@ static inline void puth4(unsigned int i);
 void usb_init(void);
 void refresh_can_tx_slots_available(void);
 void can_tx_comms_resume_usb(void);
+
+#endif  // BOARD_DRIVERS_DRIVERS_H

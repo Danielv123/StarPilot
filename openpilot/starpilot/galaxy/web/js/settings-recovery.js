@@ -1,18 +1,19 @@
+import { requestJson } from "./startup.js"
+import { WikiHelp } from './wiki-help.js'
 import { GxDialog } from "./dialog.js"
 import { GxNotice } from "./notice.js"
 import { GxState } from "./state.js"
 
 export const SettingsRecoveryPage = {
-  components: { GxDialog, GxNotice, GxState },
+  components: { WikiHelp, GxDialog, GxNotice, GxState },
   props: { mode: { type: String, default: "local" }, unauthorized: Function },
   data() { return { snapshot: null, selected: [], pending: null, busy: false, error: "", result: "", timer: null } },
   mounted() { if (this.mode !== "local") return; this.refresh(); this.timer = setInterval(() => { if (!this.pending && !this.busy) this.refresh() }, 10000) },
   beforeUnmount() { clearInterval(this.timer) },
   methods: {
     async request(path, body) {
-      const response = await fetch(path, { method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store",
-        headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) })
-      const value = await response.json()
+      const { response, data: value } = await requestJson(path, { withResponse: true, request: { method: body ? "POST" : "GET",
+        headers: body ? { "Content-Type": "application/json" } : {}, ...(body ? { body: JSON.stringify(body) } : {}) } })
       if (response.status === 401 && this.unauthorized) this.unauthorized()
       if (!response.ok) throw new Error(value.error || "Settings are unavailable")
       return value
@@ -44,7 +45,7 @@ export const SettingsRecoveryPage = {
   },
   template: `<section class="gx-settings" :inert="busy" :aria-busy="busy || undefined">
     <header class="gx-settings__header gx-page-header"><div><h2>Show Non-Default Values</h2>
-      <p>Review saved settings that differ from this vehicle’s StarPilot defaults.</p></div></header>
+      <p>Review saved settings that differ from this vehicle’s StarPilot defaults.</p></div><WikiHelp /></header>
     <GxState v-if="mode !== 'local'">Connect to local Galaxy to review saved settings.</GxState>
     <template v-else>
     <GxNotice v-if="snapshot && snapshot.resettableCount < snapshot.count" tone="warn">Some settings are unavailable for this vehicle. Their saved values remain unchanged.</GxNotice>

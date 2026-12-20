@@ -110,15 +110,22 @@ def test_actual_ui_constructor_borrows_one_collector_for_both_runtimes():
   tree = ast.parse(source.read_text())
   main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
   messages = Messages()
-  layout = SimpleNamespace(star=SimpleNamespace(_favorite_actions=(),
-                           favorites_owner=SimpleNamespace(snapshot=Mock(), invoke=Mock())), close=Mock(), poll_arabesque=Mock())
+  layout = SimpleNamespace(star=SimpleNamespace(_favorite_actions=(), controller_button_actions=Mock(),
+                           favorites_owner=SimpleNamespace(snapshot=Mock(), invoke=Mock())), close=Mock(),
+                           poll_arabesque=Mock(), poll_home_ignition=Mock())
   created = []
 
   def runtime(*args, **kwargs):
+    if 'actions' in kwargs:
+      assert kwargs['button_actions'] is layout.star.controller_button_actions
     authority = kwargs['authority']
     created.append(authority)
     assert authority.messages is messages and authority.borrowed_messages
     return SimpleNamespace(close=authority.close)
+
+  def render(*, before_frame, after_present):
+    before_frame()
+    return iter(())
 
   modules = {
     'openpilot.starpilot.ui.runtime_app': SimpleNamespace(StarMainLayout=lambda: layout, StarMiciMainLayout=lambda: layout),
@@ -134,8 +141,9 @@ def test_actual_ui_constructor_borrows_one_collector_for_both_runtimes():
     'os': SimpleNamespace(environ={}),
     'sys': sys,
     'Profile': SimpleNamespace(LARGE=SimpleNamespace(value='large'), COMPACT=SimpleNamespace(value='compact')),
-    'gui_app': SimpleNamespace(init_window=Mock(), render=lambda **kwargs: iter(())),
+    'gui_app': SimpleNamespace(init_window=Mock(), render=render),
     'ui_state': SimpleNamespace(params=Params(), sm=messages, is_offroad=lambda: True, replay_clock=None),
+    'device': SimpleNamespace(defer_ignition_wake=False, finish_display_wake=Mock()),
     'messaging': SimpleNamespace(PubMaster=Mock()),
     'update_frame': Mock(),
   }
@@ -145,6 +153,7 @@ def test_actual_ui_constructor_borrows_one_collector_for_both_runtimes():
     for big in (False, True):
       scope['BIG_UI'] = big
       scope['main']()
+      assert scope['update_frame'].call_args.kwargs['home_ignition'] is (None if big else layout.poll_home_ignition)
   assert len(created) == 4 and all(authority.closed for authority in created)
   assert messages.frame == 7
   messages.update.assert_not_called()

@@ -134,6 +134,8 @@ def capture_snapshot(controller, vm=None):
     _tree(values, 'tune.' + name, getattr(controller.torque_params, name))
   _object(values, 'pid', controller.pid)
   _tree(values, 'controller.lat_accel_request_buffer', controller.lat_accel_request_buffer)
+  if controller.mqb_speed_history is not None:
+    _tree(values, 'controller.mqb_speed_history', controller.mqb_speed_history)
   _object(values, 'controller.jerk_filter', controller.jerk_filter)
   if policy is not None:
     _object(values, 'policy', policy, ignored=('parent', 'surface', 'surface_math'))
@@ -213,7 +215,7 @@ def restore_snapshot(controller, vm, snapshot):
     setattr(obj, name, _decode(values, path, old))
 
 
-def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, curvature_limited, lat_delay):
+def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, curvature_limited, lat_delay, capture_turn_signals=False):
   values = [(name, _numeric(getattr(cs, name))) for name in _CS_FIELDS]
   values += [
     ('gearShifter', float(cs.gearShifter.raw if hasattr(cs.gearShifter, 'raw') else int(cs.gearShifter))),
@@ -226,6 +228,10 @@ def frame_input(cs, vm, params, *, active, safety_limited, desired_curvature, cu
     ('lat_delay', _numeric(lat_delay)),
   ]
   values += [('vm.' + name, _numeric(getattr(vm, name))) for name in _VM_FIELDS]
+  if getattr(cs, 'brakePressed', False):
+    values.append(('brakePressed', 1.))
+  if capture_turn_signals:
+    values.extend((('leftBlinker', bool(cs.leftBlinker)), ('rightBlinker', bool(cs.rightBlinker))))
   if len(values) > MAX_FRAME_VALUES:
     raise ValueError('frame primitive budget')
   return tuple(values)
@@ -366,7 +372,7 @@ class _FrictionRecorder:
 class SelectedControllerFactory:
   """Frozen registered CP and selected mode; construct only in learner process."""
 
-  def __init__(self, cp, mode, *, turn_assist=False, manual_baseline=(), manual_source_epoch=""):
+  def __init__(self, cp, mode, *, turn_assist=False, manual_baseline=(), manual_source_epoch="", manual_kp=None):
     from opendbc.car.car_helpers import interfaces
     from openpilot.starpilot.lateral.controller_selection import ControllerMode, policy_for
 
@@ -379,6 +385,7 @@ class SelectedControllerFactory:
     self.turn_assist = bool(turn_assist)
     self.interface_class = interfaces[cp.carFingerprint]
     self.manual_baseline, self.manual_source_epoch = tuple(manual_baseline), manual_source_epoch
+    self.manual_kp = manual_kp
     if self.manual_baseline:
       from openpilot.starpilot.lateral.torque_settings import bounds
 
@@ -397,7 +404,8 @@ class SelectedControllerFactory:
         or any(c not in '0123456789abcdef' for c in manual_source_epoch)
       ):
         raise ValueError('independent fixed manual constructor source')
-    elif manual_source_epoch:
+    elif bool(manual_source_epoch) != (manual_kp is not None) or manual_source_epoch and (
+        type(manual_source_epoch) is not str or len(manual_source_epoch) != 64 or any(c not in '0123456789abcdef' for c in manual_source_epoch)):
       raise ValueError('manual source epoch without selected manual configuration')
 
   def create(self):
@@ -412,6 +420,9 @@ class SelectedControllerFactory:
       controller = create_lateral_controller(self.cp, ci, 0.01, mode=self.mode, turn_assist=self.turn_assist)
     if controller.controller_policy != self.policy:
       raise ValueError('selected policy mismatch')
+    if self.manual_kp is not None:
+      from openpilot.starpilot.lateral.gain_runtime import install_fixed_kp
+      install_fixed_kp(self.cp, controller, self.manual_kp)
     if self.manual_baseline:
       controller.update_torque_parameters(*self.manual_baseline)
     return controller, VehicleModel(self.cp)
@@ -431,6 +442,9 @@ def _car_state(values, *, first_segment_words=None):
   for name in _CS_FIELDS:
     setattr(cs, name, bool(values[name]) if name in ('steeringPressed', 'standstill', 'steerFaultTemporary', 'steerFaultPermanent') else values[name])
   cs.gearShifter = int(values['gearShifter'])
+  cs.brakePressed = bool(values.get('brakePressed', False))
+  cs.leftBlinker = bool(values.get('leftBlinker', False))
+  cs.rightBlinker = bool(values.get('rightBlinker', False))
   return cs
 
 
@@ -1501,6 +1515,7 @@ class ControllerReplay:
       'mode': str(self.factory.mode),
       'turn_assist': self.factory.turn_assist,
       'manual_baseline': self.factory.manual_baseline,
+      **({'manual_kp': self.factory.manual_kp} if self.factory.manual_kp is not None else {}),
       'manual_source_epoch': self.factory.manual_source_epoch,
       'objective': asdict(self.objective),
       'identity': self.identity,
@@ -1565,6 +1580,7 @@ class ControllerReplay:
       or values.get('mode') != str(factory.mode)
       or values.get('turn_assist') != factory.turn_assist
       or tuple(values.get('manual_baseline', ())) != factory.manual_baseline
+      or values.get('manual_kp') != factory.manual_kp
       or values.get('manual_source_epoch', '') != factory.manual_source_epoch
       or values.get('cp_bytes') != factory.cp.as_builder().to_bytes()
     ):
@@ -1708,8 +1724,9 @@ def factory_from_snapshot(data):
       turn_assist=values['turn_assist'],
       manual_baseline=tuple(values.get('manual_baseline', ())),
       manual_source_epoch=values.get('manual_source_epoch', ''),
+      manual_kp=values.get('manual_kp'),
     )
-  if factory.manual_baseline:
+  if factory.manual_baseline or factory.manual_kp is not None:
     from openpilot.starpilot.flm.runtime_adapter_registry import baseline_values, baseline_revision, selected_descriptor, selected_identity
 
     controller, _ = factory.create()

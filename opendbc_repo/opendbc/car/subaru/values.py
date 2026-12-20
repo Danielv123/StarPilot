@@ -33,10 +33,16 @@ class CarControllerParams:
     self.STEER_DRIVER_FACTOR = 1       # from dbc
 
     if CP.flags & SubaruFlags.GLOBAL_GEN2:
-      # TODO: lower rate limits, this reaches min/max in 0.5s which negatively affects tuning
-      self.STEER_MAX = 1000
-      self.STEER_DELTA_UP = 40
-      self.STEER_DELTA_DOWN = 40
+      if CP.flags & SubaruFlags.LKAS_ANGLE:
+        self.STEER_MAX = 1000
+        self.STEER_DELTA_UP = 40
+        self.STEER_DELTA_DOWN = 40
+      else:
+        self.STEER_MAX = 1500
+        self.STEER_DELTA_UP = 35
+        self.STEER_DELTA_DOWN = 50
+    elif CP.carFingerprint in EARLY_GLOBAL_TORQUE_CARS:
+      self.STEER_MAX = 3071
     elif CP.carFingerprint == CAR.SUBARU_IMPREZA_2020:
       self.STEER_DELTA_UP = 35
       self.STEER_MAX = 1439
@@ -71,6 +77,8 @@ class SubaruSafetyFlags(IntFlag):
   GEN2 = 1
   LONG = 2
   PREGLOBAL_REVERSED_DRIVER_TORQUE = 4
+  EARLY_GLOBAL_TORQUE = 8192
+  PREGLOBAL_OUTBACK_STOCK_ACC = 8
   LKAS_ANGLE = 16
   D_PLATFORM = 64
   FIXED_ANGLE_LIMITS = 128
@@ -167,6 +175,11 @@ class CAR(Platforms):
   SUBARU_IMPREZA = SubaruPlatformConfig(
     [
       SubaruCarDocs("Subaru Impreza 2017-19"),
+    ],
+    CarSpecs(mass=1568, wheelbase=2.67, steerRatio=15),
+  )
+  SUBARU_CROSSTREK_2018 = SubaruPlatformConfig(
+    [
       SubaruCarDocs("Subaru Crosstrek 2018-19", video="https://youtu.be/Agww7oE1k-s?t=26"),
       SubaruCarDocs("Subaru XV 2018-19", video="https://youtu.be/Agww7oE1k-s?t=26"),
     ],
@@ -268,6 +281,12 @@ SUBARU_ALT_VERSION_REQUEST = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) +
 SUBARU_ALT_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0x40]) + \
   p16(0xf100)
 
+EARLY_GLOBAL_TORQUE_CARS = frozenset((CAR.SUBARU_IMPREZA, CAR.SUBARU_CROSSTREK_2018))
+
+
+FROGGER_ANGLE_SIBLINGS = frozenset((CAR.SUBARU_IMPREZA_2025, CAR.SUBARU_CROSSTREK_2025))
+
+
 FW_QUERY_CONFIG = FwQueryConfig(
   validate_fw_match=validate_fw_match,
   fw_version_regex=br"(?:[\x00-\xff]{4,5}|[\x00-\xff]{8}|[\x00-\xff]{10})",
@@ -323,3 +342,9 @@ FW_QUERY_CONFIG = FwQueryConfig(
 )
 
 DBC = CAR.create_dbc_map()
+
+
+def crosstrek_oscillation_eps(fingerprint, car_fw):
+  if fingerprint != CAR.SUBARU_IMPREZA_2020:
+    return False
+  return {fw.fwVersion for fw in car_fw if fw.ecu == Ecu.eps and fw.address == 0x746 and fw.subAddress == 0} == {b"\x0a\xc0\x04\x01"}

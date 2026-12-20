@@ -183,6 +183,18 @@ def test_small_signal_filter_is_left_right_symmetric():
     assert left.update(target, 25.) == -right.update(-target, 25.)
 
 
+@pytest.mark.parametrize('car,speed,gain', [
+  (CAR.FORD_F_150_LIGHTNING_MK1, 5., 1.64), (CAR.FORD_F_150_LIGHTNING_MK1, 13.5, 1.30),
+  (CAR.FORD_MUSTANG_MACH_E_MK1, 5., 1.30), (CAR.FORD_F_150_MK14, 5., 1.30),
+])
+def test_low_speed_turn_gain_is_platform_specific(car, speed, gain):
+  angle, cc, cs = controller(speed=speed, car=car)
+  for _ in range(60):
+    set_curve(angle, cc, cs, .01)
+    result = angle.update_angle_strategy(cc, cs, cc.actuators)
+  assert result.path_angle == pytest.approx(.01 * speed * gain, rel=1e-6)
+
+
 def test_candidate_uses_platform_defaults_not_hidden_bluepilot_tuning():
   from opendbc.bluepilot_lateral.params.param_store import ParamStore
   angle, _, _ = controller()
@@ -275,9 +287,41 @@ def test_new_invalid_frame_cannot_reuse_cached_turn_intent(invalid):
   host.update(frame, 5)
   assert host.inputs.model is not None  # Upstream correctly retains its previous complete snapshot.
   packets, _ = host.step_lateral(cc, cs, cc.actuators, 0.)
-  assert host.angle.conditioner.curvature is None
+  angle = host.angle
+  assert isinstance(angle, StarPilotFordController)
+  assert angle.conditioner.curvature is None
   assert host.angle.bp_path_angle_final == 0.
   assert all((data[0] >> 4) & 7 == 0 for address, data, _ in packets if address == 0x3D6)
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('pinion', [False, True])
+def test_unencodable_native_shadow_pauses_command_without_disarming_aol(sign, pinion):
+  from opendbc.can import CANPacker
+  from opendbc.car.ford.fordcan import CanBus
+  from openpilot.starpilot.car.ford.bluepilot import FordBluePilotController
+  from openpilot.starpilot.car.ford.controller_selection import FordController
+
+  angle, cc, cs = controller(speed=10.05, pinion=pinion)
+  source = SimpleNamespace(controller_choice=FordController.STARPILOT, current_inputs_valid=True)
+  host = FordBluePilotController(angle.CP, CANPacker('ford_lincoln_base_pt'), CanBus(angle.CP), source)
+  road = StraightRoadInputs(settings(STARTUP['on+pinion' if pinion else 'on'], True))
+  host.measured_seen = True
+  boundary = sign * (1789 if pinion else 1739)
+  outside = boundary + sign
+  for frame, (speed, samples, expected_mode) in enumerate((
+    (10_000, [outside] * 6, 1),
+    (10_050, [boundary, *([outside] * 5)], 1),
+    (10_050, [outside] * 6, 0),
+    (10_050, [outside] * 6, 0),
+    (10_050, [0] * 6, 1),
+  )):
+    host.measured_speed = speed
+    host.measured_history.extend(samples)
+    host.update(road.update(), frame * 5)
+    packets, _ = host.step_lateral(cc, cs, cc.actuators, 0.)
+    assert [(data[0] >> 4) & 7 for address, data, _ in packets if address == 0x3D6] == [expected_mode]
+    assert cc.latActive and host.lateral_active
 
 
 def test_unselected_bluepilot_angle_packets_are_unchanged():

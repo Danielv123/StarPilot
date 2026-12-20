@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from openpilot.starpilot.drive_state.owner import DriveStateOwner
+from openpilot.starpilot.drive_state.tesla_park import TeslaParkOffroad
 from openpilot.starpilot.drive_state.resolver import Mode, effective_onroad, should_start as resolve_start
 from openpilot.starpilot.storage import starpilot_storage_root
 from collections import OrderedDict, namedtuple
@@ -22,7 +23,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, PC
+from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
 from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
@@ -32,11 +33,11 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.power_telemetry import PowerTelemetry
 from openpilot.system.hardware.hardware_timing import HardwareLoopTiming
+from openpilot.system.hardware.clock_report import ClockReport
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
 from openpilot.common.version import terms_version, training_version
-from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
 from openpilot.starpilot.models import jetlink_adapter
 
 ThermalStatus = log.DeviceState.ThermalStatus
@@ -146,9 +147,16 @@ def update_jetlink_alert() -> None:
 
 def read_aggressive_cooling(params) -> bool:
   try:
-    return params.get_bool("AggressiveCoolingEnabled")
+    enabled = params.get_bool("AggressiveCoolingEnabled")
   except (UnknownKeyName, OSError, ValueError):
-    return False
+    enabled = False
+  # Report the loaded value for Galaxy only at startup and physical ignition.
+  # Telemetry failure must never change the fan controller's input.
+  try:
+    params.put_bool("AggressiveCoolingActive", enabled)
+  except (UnknownKeyName, OSError, RuntimeError, ValueError):
+    pass
+  return enabled
 
 def touch_thread(end_event):
   count = 0
@@ -233,6 +241,7 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   timing = HardwareLoopTiming()
+  clock_report = ClockReport() if COMMA_HARDWARE else None
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
 
@@ -274,7 +283,8 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
 
   params = Params()
   drive_state = DriveStateOwner(params, starpilot_storage_root() / "drive-state")
-  drive_mode = Mode.AUTO
+  requested_mode = Mode.AUTO
+  tesla_park = TeslaParkOffroad(params)
   physical_ignition_prev = None
   requested_onroad_prev = None
   power_monitor = PowerMonitoring()
@@ -327,7 +337,10 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     if physical_ignition_prev is not None or (sm.updated["pandaStates"] and len(pandaStates) > 0):
       physical_ignition_prev = physical_ignition
     if sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) == 0:
-      drive_mode = drive_state.snapshot().mode
+      requested_mode = drive_state.snapshot().mode
+      tesla_park.refresh_preference()
+    drive_mode = tesla_park.effective_mode(requested_mode, started=started_ts is not None, ignition=physical_ignition,
+                                           panda_current=sm.updated['pandaStates'] and sm.valid['pandaStates'], pandas=pandaStates)
     requested_onroad = effective_onroad(drive_mode, onroad_conditions)
     request_edge = requested_onroad_prev is not None and requested_onroad != requested_onroad_prev
     requested_onroad_prev = requested_onroad
@@ -442,12 +455,6 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     if show_alert:
       msg.deviceState.fanSpeedPercentDesired = 100
 
-    # *** registration check ***
-    if not PC:
-      # we enforce this for our software, but you are welcome
-      # to make a different decision in your software
-      startup_conditions["registered_device"] = params.get("DongleId") != UNREGISTERED_DONGLE_ID
-
     # Handle offroad/onroad transition
     timing.mark("engagement")
     should_start = resolve_start(drive_mode, onroad_conditions, startup_conditions, already_started=started_ts is not None)
@@ -501,6 +508,9 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
       started_ts = None
       if off_ts is None:
         off_ts = time.monotonic()
+
+    if clock_report is not None:
+      clock_report.update(started_ts is not None, time.monotonic())
 
     # Offroad power monitoring
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage
@@ -564,8 +574,8 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     last_uptime_ts = now_ts
 
     if (count % int(60. / DT_HW)) == 0:
-      params.put("UptimeOffroad", uptime_offroad, block=True)
-      params.put("UptimeOnroad", uptime_onroad, block=True)
+      params.put("UptimeOffroad", uptime_offroad)
+      params.put("UptimeOnroad", uptime_onroad)
 
     count += 1
     should_start_prev = should_start

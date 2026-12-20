@@ -13,7 +13,7 @@ from openpilot.starpilot.longitudinal import drive_mode as drive_mode_profiles
 from openpilot.starpilot.longitudinal.accel_profile import A_CRUISE_MAX_VALS_TRAFFIC_ALL, interpolate_accel_profile
 from openpilot.starpilot.longitudinal.profile_document import (
   DEFAULT_DECELERATION_PROFILE, active_personality_id, default_personality_profiles, interpolate_category_curve,
-  is_truck_fingerprint, profile_document,
+  is_ev_fingerprint, is_truck_fingerprint, profile_document,
 )
 from openpilot.starpilot.longitudinal.profile_preferences import (
   FOLLOW_MIN_SECONDS, FOLLOW_MAX_SECONDS, NAMES, SCALARS, TRAFFIC_JERK_SUFFIXES,
@@ -43,6 +43,7 @@ class TrafficSettings:
   profile_enabled: bool
   follow: tuple[float, float]
   jerk: tuple[tuple[float, float], ...]
+  aggressive_follow_high: float | None = None
 
 
 @dataclass(frozen=True)
@@ -178,17 +179,27 @@ def read_settings(params) -> ProfileSettings | None:
 def read_traffic_settings(params) -> TrafficSettings:
   health = read_traffic_health(params)
   if not health.valid:
-    return TrafficSettings(False, health.reason, None, False, (0.75, 1.6), ())
-  follow = (health.number('TrafficFollow'), health.number('RelaxedFollow'))
+    return TrafficSettings(False, health.reason, None, False, (0.75, 1.25), ())
+  follow = (health.number('TrafficFollow'), health.number('AggressiveFollow'))
   jerk = tuple((health.number('Traffic' + suffix) / 100.0,
-                health.number('Relaxed' + suffix) / 100.0) for suffix in TRAFFIC_JERK_SUFFIXES)
+                health.number('Aggressive' + suffix) / 100.0) for suffix in TRAFFIC_JERK_SUFFIXES)
   return TrafficSettings(True, 'valid', health.document if health.master_on else None,
-                         health.profile_enabled if health.master_on else False, follow, jerk)
+                         health.profile_enabled if health.master_on else False, follow, jerk,
+                         health.number('AggressiveFollowHigh') if health.master_on else None)
 
 
 def _traffic_value(points: tuple[float, float], speed: float) -> float:
   ratio = min(max((speed - TRAFFIC_BP[0]) / (TRAFFIC_BP[1] - TRAFFIC_BP[0]), 0.0), 1.0)
   return float(points[0] + (points[1] - points[0]) * ratio)
+
+
+def traffic_follow_seconds(settings: TrafficSettings, speed: float) -> float:
+  low, aggressive = settings.follow
+  if settings.aggressive_follow_high is not None:
+    start, end = LEGACY_FOLLOW_BP
+    ratio = min(max((speed - start) / (end - start), 0.0), 1.0)
+    aggressive += (settings.aggressive_follow_high - aggressive) * ratio
+  return _traffic_value((low, aggressive), speed)
 
 
 def resolve(settings: ProfileSettings | TrafficSettings | None, personality, v_ego: float, CP,
@@ -199,14 +210,14 @@ def resolve(settings: ProfileSettings | TrafficSettings | None, personality, v_e
   if traffic_mode:
     if not isinstance(settings, TrafficSettings) or not settings.valid or len(settings.jerk) != 5:
       return None
-    follow = _traffic_value(settings.follow, v_ego)
+    follow = traffic_follow_seconds(settings, v_ego)
     acceleration_max = interpolate_accel_profile(v_ego, A_CRUISE_MAX_VALS_TRAFFIC_ALL)
     cruise_brake_magnitude = TRAFFIC_CRUISE_BRAKE_MAGNITUDE
     traffic_braking_custom = False
     document = settings.document
     if document is not None and document['enabled'] and settings.profile_enabled:
       categories = document['profiles']['traffic']
-      ev_tuning = CP.transmissionType == car.CarParams.TransmissionType.direct
+      ev_tuning = CP.transmissionType == car.CarParams.TransmissionType.direct or is_ev_fingerprint(str(CP.carFingerprint))
       truck_tuning = is_truck_fingerprint(str(CP.carFingerprint)) and not ev_tuning
       for category in ('following', 'acceleration', 'braking'):
         config = categories[category]
@@ -243,7 +254,7 @@ def resolve(settings: ProfileSettings | TrafficSettings | None, personality, v_e
   document = settings.document
   if document is not None and document['enabled'] and settings.profile_enabled[personality_id]:
     categories = document['profiles'][personality_id]
-    ev_tuning = CP.transmissionType == car.CarParams.TransmissionType.direct
+    ev_tuning = CP.transmissionType == car.CarParams.TransmissionType.direct or is_ev_fingerprint(str(CP.carFingerprint))
     truck_tuning = is_truck_fingerprint(str(CP.carFingerprint)) and not ev_tuning
     for category in ('following', 'acceleration', 'braking'):
       config = categories[category]
@@ -322,7 +333,7 @@ def resolve_selected_profiles(document: dict | None, personality, v_ego: float, 
   identity = active_personality_id(traffic_mode, personality)
   if document is None or identity is None or not math.isfinite(v_ego) or v_ego < 0:
     return None
-  ev = CP.transmissionType == car.CarParams.TransmissionType.direct
+  ev = CP.transmissionType == car.CarParams.TransmissionType.direct or is_ev_fingerprint(str(CP.carFingerprint))
   truck = is_truck_fingerprint(str(CP.carFingerprint)) and not ev
   acceleration = braking = None
   style = 'standard'
@@ -472,3 +483,12 @@ class ProfileHost:
       self.disabled = False
       return None
     return resolve(self.settings, personality, v_ego, CP, traffic_mode=traffic_mode)
+
+
+def selected_follow_time(planner) -> float | None:
+  """Read the time the native MPC actually selected in this model cycle."""
+  try:
+    value = float(planner.mpc.params[0, 4])
+  except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+    return None
+  return value if math.isfinite(value) and 0.5 <= value <= 3.0 else None

@@ -1,12 +1,13 @@
-import { GxDialog } from "./dialog.js"
+import { WikiHelp } from './wiki-help.js'
+import { GxSaveDialog } from "./dialog.js"
 import { GxState } from "./state.js"
 import { GxNotice } from "./notice.js"
 import { reactive } from "../vendor/vue/vue.esm-browser.js"
-import { LiveCameraPreview } from "./cameras.js"
+import { mountCameraEditor, drawCameraFrame, cameraEditorLifecycle, CameraSnapshotStatus, CameraEditorSettings } from "./camera-editor.js"
+import { supportedCameraFormat } from "./camera-geometry.js"
 import { whiteBalancePref } from "./white-balance.js"
 import { BluetoothNotice, bluetoothConnection } from "./bluetooth-notice.js"
 import { SettingsFeed, isPipCropRow, settingsBusy } from "./settings.js"
-import { GalaxySettingRow } from "./galaxy-setting-row.js"
 import { displayPoint, FORMATS, maskDraft, sourcePoint } from "./pip-geometry.js"
 
 const SIDES = [
@@ -16,7 +17,7 @@ const SIDES = [
 
 export const PipPage = {
   name: "PipPage",
-  components: { GxDialog, GxState, GxNotice, BluetoothNotice, GalaxySettingRow },
+  components: { WikiHelp, GxSaveDialog, GxState, GxNotice, BluetoothNotice, CameraEditorSettings, CameraSnapshotStatus },
   props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true },
     go: { type: Function, required: true } },
   setup(props) {
@@ -46,27 +47,16 @@ export const PipPage = {
     return { state, feed, FORMATS, SIDES, bluetooth: bluetoothConnection(), pref: whiteBalancePref }
   },
   mounted() {
-    this.pref.load()
-    this._dragIndex = -1
-    this._dragSide = null
-    this.liveCamera = new LiveCameraPreview({
-      unauthorized: this.unauthorized, enabled: () => this.mode === "local",
-      publish: update => Object.assign(this.state, update), redraw: () => this.redraw(),
-    })
-    if (this.mode === "local") this.feed.start("pip")
-    this.liveCamera.start()
-    this.$nextTick(() => this.redraw())
+    mountCameraEditor(this, "pip")
   },
-  updated() { this.$nextTick(() => this.redraw()) },
-  beforeUnmount() { this.liveCamera.stop(); this.feed.stop() },
-  watch: { "pref.on"() { this.liveCamera?.refresh() } },
+  ...cameraEditorLifecycle,
   computed: {
     controls() { return (this.state.data?.rows || []).map((row, index) => ({ row, index }))
       .filter(({ row }) => !isPipCropRow(row) && !/camera availability/i.test(row.label)) },
     busy() { return settingsBusy(this.state) },
     editable() { return !!this.state.imageName && this.mode === "local" && !!this.state.data?.parked && this.state.data?.editorRow >= 0 &&
       !!this.state.data.rows[this.state.data.editorRow]?.available && !this.state.error && typeof this.state.invert === "boolean" &&
-      FORMATS.some(([w, h]) => w === this.state.width && h === this.state.height) },
+      supportedCameraFormat(this.state.width, this.state.height) },
     canEdit() { return this.editable && !this.busy && this.state.status === "ready" },
     cropLimit() {
       const frame = Math.min(this.state.width, this.state.height)
@@ -143,20 +133,10 @@ export const PipPage = {
       finally { this.state.reviewing = false }
     },
     redraw() {
-      const canvas = this.$refs.canvas
-      if (!canvas || !FORMATS.some(([w, h]) => w === this.state.width && h === this.state.height)) return
-      if (canvas.width !== this.state.width) canvas.width = this.state.width
-      if (canvas.height !== this.state.height) canvas.height = this.state.height
-      const ctx = canvas.getContext("2d")
-      if (!ctx) return
-      const w = canvas.width, h = canvas.height
-      ctx.fillStyle = "#151821"
-      ctx.fillRect(0, 0, w, h)
-      if (this.liveCamera?.image) {
-        if (this.state.invert) { ctx.save(); ctx.translate(w, 0); ctx.scale(-1, 1) }
-        ctx.drawImage(this.liveCamera.image, 0, 0, w, h)
-        if (this.state.invert) ctx.restore()
-      } else {
+      const frame = drawCameraFrame(this.$refs.canvas, this.state, this.liveCamera?.image, this.state.invert)
+      if (!frame) return
+      const { ctx, width: w, height: h } = frame
+      if (!this.liveCamera?.image) {
         ctx.strokeStyle = "#38404e"
         ctx.beginPath(); ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h); ctx.stroke()
       }
@@ -174,25 +154,25 @@ export const PipPage = {
     },
   },
   template: `
-    <section class="gx-settings gx-pip" aria-label="Blind Spot Camera & Preview saved settings" :inert="busy" :aria-busy="busy || undefined">
-      <header class="gx-settings__header gx-page-header"><div><h2>Blind Spot Camera & Preview</h2>
+    <section class="gx-settings gx-pip" aria-label="Adj Spot Camera & Preview saved settings" :inert="busy" :aria-busy="busy || undefined">
+      <header class="gx-settings__header gx-page-header"><div><h2>Adj Spot Camera & Preview</h2>
         <p>Shows a close-up of the cabin window as you drive. Whether it appears on your turn signal or when a car is in your blind spot depends on your settings. Choose which window each side covers and how much to zoom in.</p></div>
-        <div class="gx-actions"><a class="gx-btn gx-btn--tonal" href="https://wiki.firestar.link/exclusive/cameras-and-monitoring/#pip-blind-spot-camera-preview" target="_blank" rel="noopener noreferrer"><i class="bi bi-book" aria-hidden="true"></i> PiP guide</a>
-          <button type="button" class="gx-btn gx-btn--tonal" :disabled="bluetooth || state.cameraWarming" @click="liveCamera.refresh()"><i class="bi bi-camera" aria-hidden="true"></i> Take new snapshot</button><button type="button" class="gx-icon-btn" aria-label="Position side cameras" title="Position side cameras" @click="go('/theme_maker')"><i class="bi bi-layout-wtf" aria-hidden="true"></i></button></div></header>
+        <div class="gx-actions"><WikiHelp />
+          <button type="button" class="gx-btn gx-btn--tonal" :disabled="bluetooth || state.cameraWarming" @click="liveCamera.refresh()"><i class="bi bi-camera" aria-hidden="true"></i> Take new snapshot</button><button type="button" class="gx-icon-btn" aria-label="Position Adj Spot Cameras" title="Position Adj Spot Cameras" @click="go('/theme_maker')"><i class="bi bi-layout-wtf" aria-hidden="true"></i></button></div></header>
       <GxState v-if="mode !== 'local'">Local saved settings are unavailable in preview.</GxState>
       <template v-else>
         <GxNotice v-if="state.data && !state.data.parked" tone="warn">Turn the vehicle off to change these settings.</GxNotice>
-        <GxState v-if="state.status === 'loading'" loading>Reading blind-spot camera preferences and crop positions…</GxState>
-        <GxNotice tone="danger" v-else-if="state.status === 'unavailable' && !state.error">The device could not read blind-spot camera preferences or crop positions. Reconnecting automatically…</GxNotice>
+        <GxState v-if="state.status === 'loading'" loading>Reading Adj Spot Camera preferences and crop positions…</GxState>
+        <GxNotice tone="danger" v-else-if="state.status === 'unavailable' && !state.error">The device could not read Adj Spot Camera preferences or crop positions. Reconnecting automatically…</GxNotice>
         <GxNotice tone="danger" v-if="state.error">{{ state.error }}</GxNotice>
         <BluetoothNotice v-if="bluetooth" feature="Cabin camera preview">Saved settings remain available.</BluetoothNotice>
         <GxNotice tone="danger" v-else-if="state.cameraError">{{ state.cameraError }}</GxNotice>
         <div v-if="state.data" class="gx-settings__body">
 
-          <section class="gx-card gx-vasm__editor" aria-label="Blind Spot Camera crop editor">
+          <section class="gx-card gx-vasm__editor gx-card--flush-header" aria-label="Adj Spot Camera crop editor">
             <div class="gx-section__header"><i class="bi bi-crop" aria-hidden="true"></i><span class="gx-section__title">Camera Crop</span></div>
             <p class="gx-note">Drag a circle onto the cabin window you want to watch. Both crops share one size.</p>
-            <p v-if="!bluetooth" class="gx-note gx-camera-status" role="status">{{ state.cameraWarming ? "Warming up the camera · about 10 seconds…" : state.imageName ? "Snapshot ready" : "Take a cabin snapshot while parked." }}</p>
+            <CameraSnapshotStatus v-if="!bluetooth" :state="state" />
             <div class="gx-actions">
               <button v-for="side in SIDES" :key="side.key" type="button" class="gx-btn gx-btn--tonal" :disabled="!editable" :aria-pressed="state.activeSide === side.key" :aria-label="side.label" @click="choose(side.key)">{{ side.key === "centerRight" ? "Left" : "Right" }}</button>
               <button type="button" class="gx-icon-btn" :disabled="!editable || !state[state.activeSide]" aria-label="Clear selected camera crop" title="Clear selected crop" @click="clear(state.activeSide)"><i class="bi bi-eraser"></i></button>
@@ -203,16 +183,9 @@ export const PipPage = {
               <input type="range" class="gx-slider" min="20" :max="cropLimit" step="1" :value="state.cropSize" :disabled="!editable" aria-label="Camera crop size" @input="resizeCrop(Number($event.target.value))"></label>
             <p v-if="state.localNote" class="gx-note" role="status">{{ state.localNote }}</p>
           </section>
-          <section class="gx-card gx-settings__section" aria-label="Saved settings">
-            <GalaxySettingRow v-for="{ row, index } in controls" :key="state.data.page + ':' + index" :row="row" :index="index"
-              :busy="state.status !== 'ready' || state.reviewing || !!state.pending" :disabled="!state.data.parked || !!state.error"
-              :save-value="(index, value) => feed.previewValue(index, value)"
-              @review="(index, direction) => feed.preview(index, direction)" @reset-default="index => feed.resetDefault(index)" />
-          </section>
+          <CameraEditorSettings :state="state" :controls="controls" :feed="feed" />
         </div>
-        <GxDialog v-if="state.pending" labelledby="gx-pip-confirm-title" @close="feed.cancel()"><h3 id="gx-pip-confirm-title">Save changes?</h3><p>{{ state.pending.question }}</p>
-            <div class="gx-settings__controls gx-actions"><button type="button" class="gx-btn gx-btn--tonal" @click="feed.cancel()">Cancel</button>
-              <button type="button" class="gx-btn" @click="feed.confirm()">Save</button></div></GxDialog>
+        <GxSaveDialog v-if="state.pending" labelledby="gx-pip-confirm-title" title="Save changes?" :question="state.pending.question" @cancel="feed.cancel()" @save="feed.confirm()" />
       </template>
     </section>`,
 }

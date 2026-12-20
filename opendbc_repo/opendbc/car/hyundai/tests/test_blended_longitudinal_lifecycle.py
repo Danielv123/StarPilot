@@ -329,7 +329,7 @@ class TestBlendedLifecycle(unittest.TestCase):
     car._deferred_radar_can = None
     vars(car)['RI'] = SimpleNamespace(update=lambda can_list: None)
     vars(car)['state_publish'] = lambda *args: calls.append('state')
-    car.CP = SimpleNamespace(passive=False)
+    car.CP = SimpleNamespace(brand='hyundai', passive=False)
     car.ci_initialized = False
 
     class SM(dict):
@@ -384,7 +384,7 @@ class TestBlendedStartupScope(unittest.TestCase):
       setattr(cp, field, value)
       self.assertFalse(hdai_startup_qualified(cp), field)
       self.assertFalse(eligible(cp), field)
-    for flag in (HyundaiFlags.USE_FCA, HyundaiFlags.CANFD_LKA_STEER_MSG, HyundaiFlags.LEGACY):
+    for flag in (HyundaiFlags.CANFD_LKA_STEER_MSG, HyundaiFlags.LEGACY):
       cp = active.as_reader().as_builder()
       cp.flags |= flag.value
       self.assertFalse(hdai_startup_qualified(cp))

@@ -69,9 +69,9 @@ def create_extension(parent, cp, mode, selected, *, turn_assist=False, learned=F
     if supported_cp(cp):
       return TorqueExtension(Rav4TSS2TorquePolicy(parent, cp))
   if selected == 'corolla_tss2':
-    from openpilot.starpilot.lateral.corolla_tss2_policy import CorollaTSS2TorquePolicy, supported_cp
+    from openpilot.starpilot.lateral.corolla_tss2_policy import CorollaTSS2GasTorquePolicy, CorollaTSS2TorquePolicy, gas_cp, supported_cp
     if supported_cp(cp):
-      return TorqueExtension(CorollaTSS2TorquePolicy(parent, cp))
+      return TorqueExtension((CorollaTSS2GasTorquePolicy if gas_cp(cp) else CorollaTSS2TorquePolicy)(parent, cp))
   if selected in ('ordinary_camera', 'silverado_cc'):
     from openpilot.starpilot.lateral.camera_policy import CameraTorquePolicy
     return TorqueExtension(CameraTorquePolicy(parent, cp))
@@ -118,6 +118,6 @@ def create_turn_assist(cp, enabled):
 
 
 def apply_turn_assist(parent, cs, vm, params, curvature, output):
-  if parent.turn_assist is None:
+  if parent.turn_assist is None or not getattr(parent, "turn_assist_maneuver", False):
     return output
   return parent.turn_assist.apply(cs, vm, params, curvature, output, parent.steer_max)

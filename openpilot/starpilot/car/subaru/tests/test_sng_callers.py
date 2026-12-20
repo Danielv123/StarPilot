@@ -48,18 +48,19 @@ class CallerRow(TypedDict):
 
 
 @pytest.mark.parametrize("aol", [False, True])
-@pytest.mark.parametrize('candidate,software', [(CAR.SUBARU_ASCENT, False), (CAR.SUBARU_IMPREZA, False),
+@pytest.mark.parametrize('candidate,software', [(CAR.SUBARU_ASCENT, False), (CAR.SUBARU_IMPREZA, False), (CAR.SUBARU_CROSSTREK_2018, False),
                                                    (CAR.SUBARU_IMPREZA_2020, False), (CAR.SUBARU_FORESTER, False),
                                                    (CAR.SUBARU_IMPREZA_2020, True)])
 def test_sng_actual_stock_callers(candidate, software, aol, subaru_native_pair, tmp_path):
-  fw = firmware_records(candidate, FW_VERSIONS, "subaru")
+  early_global = candidate in (CAR.SUBARU_IMPREZA, CAR.SUBARU_CROSSTREK_2018)
+  fw = firmware_records(CAR.SUBARU_IMPREZA if early_global else candidate, FW_VERSIONS, "subaru")
   rows: list[CallerRow] = []
   with actual_factory(
     candidate,
     gen_empty_fingerprint(),
     fw,
     "0" * 17,
-    manual=False,
+    manual=candidate == CAR.SUBARU_CROSSTREK_2018,
     aol=aol,
     preferences={"SubaruSNG": True, "SubaruRedneckCruise": software},
   ) as (
@@ -73,6 +74,8 @@ def test_sng_actual_stock_callers(candidate, software, aol, subaru_native_pair, 
     assert cp.pcmCruise and not cp.openpilotLongitudinalControl and not cp.alphaLongitudinalAvailable
     assert cp.alternativeExperience == (32 if aol else 0) and not cp.dashcamOnly
     expected_word = (520 if software else 8) | (IMPREZA_MAIN_AOL if aol and candidate == CAR.SUBARU_IMPREZA_2020 else 0)
+    if early_global:
+      expected_word |= 8192
     assert cp.safetyConfigs[0].safetyParam == expected_word and cp.autoResumeSng
     sd, controls = SelfdriveD(CP=cp), Controls()
     stream = CompleteCan(ci)
@@ -158,7 +161,8 @@ def test_sng_actual_stock_callers(candidate, software, aol, subaru_native_pair, 
         real_new = messaging.new_message
 
         def stamped(service=None, size=None, *, _real_new=real_new, _now=now, **kwargs):
-          return _real_new(service, size, **({"logMonoTime": _now} | kwargs))
+          kwargs.setdefault('logMonoTime', _now)
+          return _real_new(service, size, **kwargs)
 
         def capture(service, msg, _published=published):
           wire = msg if isinstance(msg, bytes) else msg.to_bytes()
@@ -304,7 +308,7 @@ def test_sng_actual_stock_callers(candidate, software, aol, subaru_native_pair, 
           assert not safety.aol_get_permission_mask() if aol else True
         if tick < 50 or 110 <= tick < 140 or brake or reverse or temporary or not main:
           assert not any(address == 0x40 and bytes.fromhex(data)[4] == 5 for address, data, _bus, _accepted in emitted), (tick, emitted)
-      assert any(row['throttle'] == 5 for row in rows[80:100]), rows[75:100]
+      assert not any(row['throttle'] == 5 for row in rows), rows[75:100]
       assert any(row['speed'] > 0 for row in rows[100:110]), rows[98:110]
       assert all(not row['long'] for row in rows)
     finally:

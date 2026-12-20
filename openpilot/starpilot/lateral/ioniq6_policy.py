@@ -7,7 +7,7 @@ import math
 import numpy as np
 
 from opendbc.car import structs
-from opendbc.car.hyundai.values import CAR
+from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from openpilot.common.constants import CV
 from openpilot.common.scalar_clip import clip_scalar
 from openpilot.starpilot.lateral.torque_shaping import (
@@ -31,6 +31,7 @@ from openpilot.starpilot.lateral.torque_shaping import (
 HKG_CANFD_BASE_FRICTION_THRESHOLD = 0.39
 IONIQ_6_2025_HIGHWAY_FRICTION_THRESHOLD_INCREASE = 0.50
 IONIQ_6_STANDARD_FRICTION_THRESHOLD_INCREASE = 0.65
+IONIQ_6_STANDARD_HIGHWAY_FRICTION_THRESHOLD_INCREASE = 0.15
 
 IONIQ_6_CARS = (CAR.HYUNDAI_IONIQ_6,)
 
@@ -132,6 +133,7 @@ IONIQ_6_HIGHWAY_OUTPUT_TAPER_SPEED = 23.5
 IONIQ_6_HIGHWAY_OUTPUT_TAPER_SPEED_WIDTH = 2.0
 
 IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_MAX = 0.18
+IONIQ_6_STANDARD_HIGHWAY_TRANSITION_EXTRA_TAPER = 0.10
 
 IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_LAT = 1.05
 
@@ -672,13 +674,17 @@ def get_ioniq_6_highway_output_taper_scale(desired_lateral_accel: float, v_ego: 
   reduction = IONIQ_6_HIGHWAY_OUTPUT_TAPER_MAX * speed_weight * center_weight
   return 1.0 - reduction
 
-def get_ioniq_6_highway_transition_output_taper_scale(desired_lateral_accel: float, desired_lateral_jerk: float, v_ego: float) -> float:
+def get_ioniq_6_highway_transition_output_taper_scale(desired_lateral_accel: float, desired_lateral_jerk: float, v_ego: float,
+                                                    *, damp_standard_highway: bool = False) -> float:
   speed_weight = _ioniq_6_sigmoid((v_ego - IONIQ_6_HIGHWAY_OUTPUT_TAPER_SPEED) / IONIQ_6_HIGHWAY_OUTPUT_TAPER_SPEED_WIDTH)
   center_weight = _ioniq_6_sigmoid((IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_LAT - abs(desired_lateral_accel)) /
                                    IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_LAT_WIDTH)
   jerk_weight = _ioniq_6_sigmoid((abs(desired_lateral_jerk) - IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_JERK) /
                                  IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_JERK_WIDTH)
-  reduction = IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_MAX * speed_weight * center_weight * jerk_weight
+  max_reduction = IONIQ_6_HIGHWAY_TRANSITION_OUTPUT_TAPER_MAX
+  if damp_standard_highway:
+    max_reduction += IONIQ_6_STANDARD_HIGHWAY_TRANSITION_EXTRA_TAPER * np.interp(v_ego, [25.0, 30.0], [0.0, 1.0])
+  reduction = max_reduction * speed_weight * center_weight * jerk_weight
   return 1.0 - reduction
 
 def get_ioniq_6_low_speed_angle_assist_torque(desired_angle_deg: float, actual_angle_deg: float,
@@ -766,6 +772,9 @@ class Ioniq6TorquePolicy:
     self.parent = parent
     self.dt = parent.dt
     self.is_2025 = is_ioniq_6_2025_model(CP)
+    self.damp_pulses = bool(not self.is_2025 and surface is None and CP.openpilotLongitudinalControl and
+                            not CP.pcmCruise and CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
+    self.correction_torque = None
     self.vehicle_factor = float(CP.lateralTuning.torque.latAccelFactor)
     parent.pid = PIDController([[0.0], [KP_INTERP[-1]]], KI, rate=1 / self.dt)
     parent.torque_params.latAccelFactor = self.vehicle_factor * IONIQ_6_BASE_LAT_ACCEL_FACTOR_MULT
@@ -780,6 +789,21 @@ class Ioniq6TorquePolicy:
     self.prev_steering_pressed = False
     self.prev_center_friction = None
     self.low_speed_reset_threshold = min(max(CP.minSteerSpeed, 0.3), IONIQ_6_LOW_SPEED_PID_RESET_SPEED)
+
+  def damp_correction(self, torque, speed):
+    # Filter only growth. Never hold torque through an unwind or carry its sign across a reversal.
+    previous = self.correction_torque
+    if previous is None:
+      self.correction_torque = torque
+      return torque
+    highway = clip_scalar((speed - 10.0) / 17.0, 0.0, 1.0)
+    alpha = self.dt / (self.dt + 0.035 + 0.12 * highway)
+    filtered = previous + alpha * (torque - previous)
+    self.correction_torque = min(max(filtered, min(0.0, torque)), max(0.0, torque))
+    # Fade out on larger turns and bound the change even during a fast turn-in.
+    knee = 0.45 - 0.34 * highway
+    weight = (0.6 + 0.3 * highway) * clip_scalar(2.0 - abs(torque) / knee, 0.0, 1.0)
+    return torque + weight * clip_scalar(self.correction_torque - torque, -0.04, 0.04)
 
   def center_friction(self, friction, CS, *, saturated):
     """Bound growing unsaturated friction in lateral-acceleration units."""
@@ -798,19 +822,21 @@ class Ioniq6TorquePolicy:
     return friction
 
   def turn_assist_active(self, CS) -> bool:
-    return bool(self.turn_assist and math.isfinite(CS.vEgo) and
+    return bool(self.turn_assist and getattr(self.parent, "turn_assist_maneuver", False) and math.isfinite(CS.vEgo) and
                 CS.vEgo >= self.turn_assist_min_speed and not CS.standstill and
                 CS.gearShifter == structs.CarState.GearShifter.drive and
                 not CS.steeringPressed and not CS.steerFaultTemporary and not CS.steerFaultPermanent)
 
   def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay):
     parent = self.parent
+    surface, surface_math = self.surface, self.surface_math
     pid_log = log.ControlsState.LateralTorqueState.new_message()
     pid_log.version = 2
     measured_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
     measurement = measured_curvature * CS.vEgo ** 2
     future_desired_lateral_accel = desired_curvature * CS.vEgo ** 2
     if not active:
+      self.correction_torque = None
       self.prev_center_friction = None
       parent.pid.reset()
       self.curvature_request_buffer.append(desired_curvature)
@@ -828,8 +854,8 @@ class Ioniq6TorquePolicy:
     roll_offset_fade = float(np.interp(CS.vEgo, FF_ROLL_OFFSET_FADE_BP, FF_ROLL_OFFSET_FADE_V))
     roll_compensation = params.roll * ACCELERATION_DUE_TO_GRAVITY * roll_offset_fade
     effective_deadzone_deg = parent.steering_angle_deadzone_deg
-    if self.surface is not None:
-      effective_deadzone_deg += self.surface_math.center_deadband(self.surface, CS.vEgo)
+    if surface is not None and surface_math is not None:
+      effective_deadzone_deg += surface_math.center_deadband(surface, CS.vEgo)
     curvature_deadzone = abs(VM.calc_curvature(math.radians(effective_deadzone_deg), CS.vEgo, 0.0))
     lateral_accel_deadzone = curvature_deadzone * CS.vEgo ** 2
     lateral_accel_deadzone = auto_stages.apply_selected_deadzone(parent, CS, VM, float(lateral_accel_deadzone), desired_curvature,
@@ -864,26 +890,27 @@ class Ioniq6TorquePolicy:
       error_with_lsf *= get_ioniq_6_2025_low_speed_center_error_scale(setpoint, desired_lateral_jerk, CS.vEgo)
     pid_log.error = float(error_with_lsf)
     ff = gravity_adjusted_future_lateral_accel - parent.torque_params.latAccelOffset * roll_offset_fade
-    if self.surface is None:
+    if (surface is None or surface_math is None):
       center_taper = get_ioniq_6_center_taper_scale(setpoint, CS.vEgo)
       directional_target = get_ioniq_6_directional_taper_scale(setpoint, desired_lateral_jerk, CS.vEgo)
     else:
-      center_taper = self.surface_math.center_taper(self.surface, CS.vEgo, setpoint)
-      directional_target = self.surface_math.directional_taper_target(self.surface, CS.vEgo, setpoint, desired_lateral_jerk)
+      center_taper = surface_math.center_taper(surface, CS.vEgo, setpoint)
+      directional_target = surface_math.directional_taper_target(surface, CS.vEgo, setpoint, desired_lateral_jerk)
     directional_taper = self.directional_taper_filter.update(directional_target)
-    if self.surface is None:
+    if (surface is None or surface_math is None):
       ff *= get_ioniq_6_ff_scale(setpoint, desired_lateral_jerk, CS.vEgo, directional_taper_scale=directional_taper) * center_taper
     else:
-      ff *= self.surface_math.feedforward_scale(self.surface, CS.vEgo, setpoint, desired_lateral_jerk, directional_taper) * center_taper
+      ff *= surface_math.feedforward_scale(surface, CS.vEgo, setpoint, desired_lateral_jerk, directional_taper) * center_taper
     if not self.is_2025:
       ff *= get_ioniq_6_2023_unwind_ff_scale(setpoint, measurement, desired_lateral_jerk, CS.vEgo)
-    if self.surface is None:
+    if (surface is None or surface_math is None):
       friction_threshold = get_ioniq_6_friction_threshold(CS.vEgo, setpoint, desired_lateral_jerk) / max(center_taper, 1e-3)
     else:
-      friction_threshold = self.surface_math.friction_threshold(self.surface, CS.vEgo, setpoint, desired_lateral_jerk) / max(center_taper, 1e-3)
+      friction_threshold = surface_math.friction_threshold(surface, CS.vEgo, setpoint, desired_lateral_jerk) / max(center_taper, 1e-3)
     if not self.is_2025 and not CS.steeringPressed and not self.prev_steering_pressed:
       friction_threshold *= 1.0 + IONIQ_6_STANDARD_FRICTION_THRESHOLD_INCREASE * float(np.interp(CS.vEgo, [3.0, 12.0], [0.0, 1.0]))
-    if self.surface is None and not self.is_2025 and not CS.steeringPressed and not self.prev_steering_pressed:
+      friction_threshold *= 1.0 + IONIQ_6_STANDARD_HIGHWAY_FRICTION_THRESHOLD_INCREASE * float(np.interp(CS.vEgo, [20.0, 27.0], [0.0, 1.0]))
+    if (surface is None or surface_math is None) and not self.is_2025 and not CS.steeringPressed and not self.prev_steering_pressed:
       friction_threshold += get_ioniq_6_2023_center_friction_increment(
         CS.vEgo, setpoint, measurement, desired_lateral_jerk, future_desired_lateral_accel) / max(center_taper, 1e-3)
     if self.is_2025 and not CS.steeringPressed:
@@ -917,17 +944,24 @@ class Ioniq6TorquePolicy:
       desired_angle = math.degrees(VM.get_steer_from_curvature(-desired_curvature, CS.vEgo, params.roll))
       actual_angle = CS.steeringAngleDeg - params.angleOffsetDeg
       if math.isfinite(desired_angle) and math.isfinite(actual_angle) and math.isfinite(output_torque):
-        if self.surface is None:
+        if (surface is None or surface_math is None):
           output_torque = get_ioniq_6_low_speed_angle_assist_torque(desired_angle, actual_angle, output_torque, CS.vEgo)
         else:
-          output_torque = self.surface_math.low_speed_output(self.surface, self.surface_math.SurfaceInput(
+          output_torque = surface_math.low_speed_output(surface, surface_math.SurfaceInput(
             CS.vEgo, setpoint, desired_lateral_jerk, desired_angle, actual_angle, output_torque, False, directional_taper))
     output_torque *= get_ioniq_6_highway_output_taper_scale(setpoint, CS.vEgo)
-    output_torque *= get_ioniq_6_highway_transition_output_taper_scale(setpoint, desired_lateral_jerk, CS.vEgo)
+    output_torque *= get_ioniq_6_highway_transition_output_taper_scale(
+      setpoint, desired_lateral_jerk, CS.vEgo,
+      damp_standard_highway=not (self.is_2025 or CS.steeringPressed or self.prev_steering_pressed))
     if self.is_2025:
       output_torque *= get_ioniq_6_2025_center_output_scale(setpoint, CS.vEgo)
       output_limit = get_ioniq_6_2025_low_speed_output_limit(setpoint, desired_lateral_jerk, CS.vEgo)
       output_torque = clip_scalar(output_torque, -output_limit, output_limit)
+    if self.damp_pulses:
+      if CS.steeringPressed or self.prev_steering_pressed or CS.steerFaultTemporary or CS.steerFaultPermanent:
+        self.correction_torque = None
+      else:
+        output_torque = self.damp_correction(output_torque, CS.vEgo)
     pid_log.active = True
     pid_log.p = float(parent.pid.p)
     pid_log.i = float(parent.pid.i)

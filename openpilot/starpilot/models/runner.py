@@ -4,11 +4,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 import weakref
 
 import numpy as np
-from tinygrad import Tensor, dtypes
+from tinygrad import Device, Tensor, dtypes
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.drive_helpers import MIN_SPEED, smooth_value
@@ -19,10 +19,14 @@ from openpilot.starpilot.models.catalog import ARTIFACT_ABI, COMPILER_REVISION
 from openpilot.starpilot.models.receipt import PreparedArtifact, artifact_identity, prepare_artifact
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
+if TYPE_CHECKING:
+  from openpilot.selfdrive.modeld.loop_timing import CatalogInferenceTiming
+
 
 SUPPORTED_VERSIONS = frozenset(f"v{version}" for version in range(8, 17))
 REQUIRED_OUTPUTS = frozenset(("plan", "lane_lines", "lane_lines_prob", "road_edges", "lead", "lead_prob",
                               "meta", "desire_pred", "pose", "wide_from_device_euler", "road_transform"))
+BEHAVIOR_COND = float(os.getenv("BEHAVIOR_COND", "1.0"))
 
 
 @dataclass(frozen=True)
@@ -47,7 +51,7 @@ class SharedCameraWarp:
 def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_version: str, chestnut: bool,
                         model_id: str, expected_sha256: str | None, *, root: Path | None = None,
                         coherent_warp: Callable[[Any], None] | None = None) -> tuple["CatalogModelState", PreparedArtifact]:
-  from openpilot.starpilot.models.manager import ROOT, state_lock
+  from openpilot.starpilot.models.manager import ROOT, catalog, state_lock
 
   if expected_sha256 is None:
     raise ValueError("selected catalog model has no verified digest")
@@ -56,7 +60,21 @@ def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_ve
     prepared = prepare_artifact(artifact_path, identity)
     if prepared.sha256 != expected_sha256:
       raise ValueError("selected catalog model changed before loading")
-    model = CatalogModelState(cam_w, cam_h, artifact_path, behavior_version, chestnut)
+    from openpilot.starpilot.models.chronos_plan import CHRONOS_RELEASES, ROAD_CONTEXT_FORMAT, road_context_release
+    release = CHRONOS_RELEASES.get(model_id)
+    row = catalog(ROOT if root is None else root).get(model_id, {}) if release is None and not chestnut else {}
+    road_context = row.get("artifact_format") == ROAD_CONTEXT_FORMAT
+    if road_context:
+      if row["artifact_sha256"] != expected_sha256:
+        raise ValueError("Road-context catalog identity changed before loading")
+      release = road_context_release(row)
+    if release is not None:
+      from openpilot.starpilot.models.chronos import ChronosModelState
+      if chestnut or behavior_version != "v16":
+        raise ValueError("Chronos requires its on-device v16 configuration")
+      model = ChronosModelState(cam_w, cam_h, artifact_path, release, road_context=road_context)
+    else:
+      model = CatalogModelState(cam_w, cam_h, artifact_path, behavior_version, chestnut)
     if coherent_warp is not None:
       model.move_warp_output(coherent_warp)
     model.warmup()
@@ -156,6 +174,7 @@ class CatalogModelState:
 
   lat_delay: float
   frame_drop_ratio: float
+  model_id: str
   vision_input_names = ("img", "big_img")
 
   def __init__(self, cam_w: int, cam_h: int, artifact_path: Path, behavior_version: str, chestnut: bool):
@@ -177,6 +196,7 @@ class CatalogModelState:
     self.onnx_history = self.model_type == "supercombo" and bool(self.metadata["model"].get("state_pairs"))
     self.queue_device = artifact["execution_device"]
     self.warp_device = artifact["warp_device"]
+    self._mapped_camera_transforms = self.onnx_history and self.metadata["model"].get("mapped_camera_transforms", False)
     if (not isinstance(self.queue_device, str) or not isinstance(self.warp_device, str) or
         chestnut != (self.queue_device.rsplit("+", 1)[-1].split(":", 1)[0] == "AMD")):
       raise ValueError("catalog model execution hardware mismatch")
@@ -235,6 +255,8 @@ class CatalogModelState:
     else:
       self.input_queues, self.npy = make_split_input_queues(self.metadata["vision"]["input_shapes"], self.policy_input_shapes,
                                                          self.frame_skip, self.queue_device)
+    if "behavior_cond" in self.npy:
+      self.npy["behavior_cond"][:] = BEHAVIOR_COND
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     self._blob_cache: dict[tuple[str, int], Tensor] = {}
     self.last_warp: SharedCameraWarp | None = None
@@ -295,6 +317,9 @@ class CatalogModelState:
   def warp_frames(self, pointers: tuple[int, int], tfm: np.ndarray, big_tfm: np.ndarray) -> Tensor:
     """Enqueue the camera warp of the frames at these addresses, on the inputs its JIT was captured with.
     run() calls it, and so does Jetlink's link (jetlink_warp) on the frames the large model drives."""
+    if self._mapped_camera_transforms:
+      # The host writes these buffers directly, including when Jetlink owns the preceding warp.
+      Device[self.warp_device].synchronize()
     self.npy["tfm"][:] = tfm
     self.npy["big_tfm"][:] = big_tfm
     frames = {}
@@ -307,7 +332,8 @@ class CatalogModelState:
                              frame=frames["img"], big_frame=frames["big_img"])
 
   def enqueue(self, bufs: dict, transforms: dict[str, np.ndarray], inputs: dict[str, np.ndarray],
-          after_enqueue: Callable[[], None] | None = None, *, shared_warp: SharedCameraWarp | None = None) -> tuple:
+          after_enqueue: Callable[[], None] | None = None, *, shared_warp: SharedCameraWarp | None = None,
+          timing: 'CatalogInferenceTiming | None' = None) -> tuple:
     if self._pending_frame is not None:
       raise RuntimeError("Finish the current model frame before enqueueing another")
     self.last_warp = None
@@ -325,10 +351,14 @@ class CatalogModelState:
     for name, value in self.npy.items():
       if name not in ("desire", "tfm", "big_tfm", "prev_feat") and name in inputs:
         value[:] = inputs[name]
+    if timing is not None:
+      timing.mark()
     if shared_warp is None:
       warped = self.warp_frames(pointers, transforms["img"], transforms["big_img"])
     else:
       warped = shared_warp.tensor
+    if timing is not None:
+      timing.mark()
     policy_inputs = {key: self.input_queues[key] for key in self.policy_input_keys}
     output_tensors = (self.run_policy(**policy_inputs, warped=warped) if self.image_history_pipeline == "policy" else
                       self.run_policy(**policy_inputs, img=warped[0], big_img=warped[1]))
@@ -340,29 +370,39 @@ class CatalogModelState:
     self._pending_frame = (output_tensors, self.last_warp)
     return self._pending_frame
 
-  def finish(self, queued: tuple) -> dict[str, np.ndarray]:
+  def finish(self, queued: tuple, *, timing: 'CatalogInferenceTiming | None' = None) -> dict[str, np.ndarray]:
     if queued is not self._pending_frame:
       raise ValueError("Model frame belongs to a different or completed enqueue")
     self._pending_frame = None
     output_tensors = queued[0]
     try:
+      # Materializing the outputs includes the runtime's existing device wait.
       outputs = [output.numpy().flatten() for output in output_tensors]
+      if timing is not None:
+        timing.mark()
       if not all(np.isfinite(output).all() for output in outputs):
         raise ValueError("catalog model output not finite")
       parsed = self._parse(outputs)
-      if not REQUIRED_OUTPUTS <= parsed.keys() or not all(np.isfinite(value).all() for value in parsed.values()):
+      if not REQUIRED_OUTPUTS <= parsed.keys() or not np.isfinite(np.concatenate(tuple(parsed.values()), axis=None)).all():
         raise ValueError("catalog model parsed outputs invalid")
       if os.getenv("SEND_RAW_PRED"):
         parsed["raw_pred"] = np.concatenate(outputs)
+      if timing is not None:
+        timing.mark()
       return parsed
     except Exception:
       self.last_warp = None
       raise
 
   def run(self, bufs: dict, transforms: dict[str, np.ndarray], inputs: dict[str, np.ndarray],
-          after_enqueue: Callable[[], None] | None = None, *, shared_warp: SharedCameraWarp | None = None) -> dict[str, np.ndarray]:
+          after_enqueue: Callable[[], None] | None = None, *, shared_warp: SharedCameraWarp | None = None,
+          timing: 'CatalogInferenceTiming | None' = None) -> dict[str, np.ndarray]:
     try:
-      return self.finish(self.enqueue(bufs, transforms, inputs, after_enqueue, shared_warp=shared_warp))
+      if timing is None:
+        return self.finish(self.enqueue(bufs, transforms, inputs, after_enqueue, shared_warp=shared_warp))
+      frame = self.enqueue(bufs, transforms, inputs, after_enqueue, shared_warp=shared_warp, timing=timing)
+      timing.mark()
+      return self.finish(frame, timing=timing)
     except Exception:
       self._pending_frame = None
       self.last_warp = None

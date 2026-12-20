@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
+from openpilot.common.test import require_value
 from openpilot.starpilot.models.catalog import BUNDLED_CURRENT, BY_ID
 from openpilot.starpilot.models.status import ModelHealth, ModelStatus, ModelVariant
 from openpilot.starpilot.ui.feature_settings_state import (feature_action_rects, feature_page_rows, feature_row_top, feature_scroll, toolbar_rects,
@@ -59,7 +60,7 @@ class TestModelPage(unittest.TestCase):
     self.assertTrue(all(not row.available and not row.page for row in page.rows))
     self.assertIsNone(FeatureInput.target(1980, 300, page))
     self.assertIsNone(FeatureInput.target(600, 60, page))
-    self.assertEqual(FeatureInput.target(100, 60, replace(page, sidebar_expanded=False)).kind, "back")
+    self.assertEqual(require_value(FeatureInput.target(100, 60, replace(page, sidebar_expanded=False))).kind, "back")
 
   def test_missing_receipt_does_not_look_active(self):
     status = ModelStatus(BUNDLED_CURRENT, None, None, ModelHealth.IDENTITY_UNAVAILABLE,
@@ -126,7 +127,7 @@ class TestModelManager(unittest.TestCase):
     self.data = {"schemaVersion": 1, "models": [self.small, self.big, self.pending, self.missing], "isOnroad": False,
                  "activeSmallModel": "small", "activeBigModel": "big", "currentModel": "small", "downloading": False,
                  "capabilities": {"select": True, "download": True, "downloadAll": True, "favorites": True, "delete": True, "cancel": True,
-                                  "randomizer": True, "exclusions": True}}
+                                  "randomizer": True, "exclusions": True, "refresh": True}}
 
   def test_verified_profiles_and_pending_catalog_are_distinct(self):
     def picks(data, profile):
@@ -158,7 +159,8 @@ class TestModelManager(unittest.TestCase):
     self.assertFalse(model_action_allowed(self.data, "delete", self.big))
     self.assertTrue(model_action_allowed({**self.data, "activeBigModel": ""}, "delete", self.big))
     self.assertFalse(model_action_allowed({**self.data, "capabilities": {}}, "active", self.small, "small"))
-    moving = {**self.data, "isOnroad": True, "downloading": False}
+    moving = {**self.data, "isOnroad": True, "downloading": False,
+              "capabilities": cast(dict, self.data["capabilities"]) | {"download": False, "downloadAll": False, "refresh": False}}
     self.assertTrue(model_action_allowed(moving, "active", self.small, "small"))
     self.assertTrue(model_action_allowed(moving, "active", self.big, "big"))
     self.assertFalse(model_action_allowed(moving | {"jetlinkBig": True}, "active", self.big, "big"))
@@ -175,6 +177,8 @@ class TestModelManager(unittest.TestCase):
     self.assertEqual(state.rows[0].actions, (("Small", True), ("Big", True)))
     x, y, width, height = feature_action_rects(state.rows[0], feature_row_top(state))[1]
     action = FeatureInput.target(x + width / 2, y + height / 2, state)
+    assert action is not None
+    assert action.row is not None
     self.assertEqual((action.kind, action.row.key, action.direction), ("action", "models:active", 1))
     self.assertEqual([row.label for row in state.rows[:3]], ["Active Models", "Model Randomizer", "Model Catalog"])
     self.assertTrue(all(not row.available for row in state.rows[3:]))
@@ -197,7 +201,7 @@ class TestModelManager(unittest.TestCase):
                      ("Delete", "delete", "big", ""))
     self.assertEqual(model_row_intent(self.data, "models:pick:big", "model:", 0), ("Use", "active", "", "big"))
     self.assertEqual(catalog.rows[0].key, "models:downloads")
-    self.assertEqual(catalog.rows[0].actions, (("Refresh", False), ("Get All", True)))  # the fixture grants no refresh capability
+    self.assertEqual(catalog.rows[0].actions, (("Refresh", True), ("Get All", True)))
     self.assertEqual(model_row_intent(self.data, "models:catalog", "models:downloads", 1), ("Get All", "download_all", "", ""))
     self.assertEqual(model_row_intent(self.data | {"downloading": True}, "models:catalog", "models:downloads", 0),
                      ("Cancel", "cancel", "", ""))
@@ -219,6 +223,7 @@ class TestModelManager(unittest.TestCase):
     self.assertEqual(feature_page_rows(catalog), 4)
     self.assertEqual(feature_scroll(0, 1, 9, feature_page_rows(catalog)), 4)
     first = FeatureInput.target(1000, feature_row_top(catalog) + 77, catalog)
+    assert first is not None
     self.assertEqual((first.kind, first.row), ("details", catalog.rows[0]))
     self.assertEqual(model_request(self.data, "download", "missing", allow_gpu=True),
                      ("download", {"model": "missing", "allowGpuWithoutGpu": True}))
@@ -241,6 +246,184 @@ class TestModelManager(unittest.TestCase):
       self.assertEqual(session.model_size, "all")
       callback(DialogResult.CONFIRM)
     self.assertEqual((session.model_size, session.model_scroll), ("big", 0))
+
+  def test_compact_catalog_does_not_wait_or_queue_duplicate_reads(self):
+    from concurrent.futures import Future
+    from openpilot.starpilot.ui.runtime_app import StarShellSession
+
+    session = StarShellSession.__new__(StarShellSession)
+    session.profile = Profile.COMPACT
+    session.model_manager = manager = mock.Mock()
+    manager.prepare_snapshot.return_value = (True, True)
+    session._model_reader = executor = mock.Mock()
+    pending = executor.submit.return_value = Future()
+    self.assertIsNone(session.model_manager_snapshot())
+    self.assertFalse(session.model_read_ready())
+    self.assertIsNone(session.model_manager_snapshot())
+    executor.submit.assert_called_once_with(manager.read_snapshot, True, True)
+    pending.set_result(self.data)
+    self.assertTrue(session.model_read_ready())
+    self.assertIs(session.model_manager_snapshot(), self.data)
+    self.assertFalse(session.model_read_ready())
+    session._model_data = (0, self.data)
+    pending = executor.submit.return_value = Future()
+    self.assertIs(session.model_manager_snapshot(), self.data)
+    manager.snapshot.return_value = self.data | {"isOnroad": True}
+    self.assertTrue(session.model_manager_snapshot(fresh=True)["isOnroad"])
+    pending.set_result(self.data)
+    self.assertTrue(session.model_manager_snapshot()["isOnroad"])
+    manager.snapshot.assert_called_once_with()
+
+  def test_model_storage_permission_error_recovers_without_changing_selection(self):
+    from openpilot.starpilot.ui import runtime_app
+
+    session = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
+    session.model_source = mock.Mock()
+    session.model_source.snapshot.return_value = ModelStatus(BUNDLED_CURRENT, None, None, ModelHealth.UNAVAILABLE, False, None, None)
+    session.model_manager_snapshot = mock.Mock(side_effect=[PermissionError("model storage"), self.data])
+    with mock.patch.object(runtime_app.cloudlog, "exception"):
+      blocked = session.model_snapshot()
+    self.assertEqual(blocked.title, "Model storage unavailable")
+    self.assertFalse(any(row.actions for row in blocked.rows))
+    self.assertEqual(session.model_snapshot().rows[0].key, "models:active")
+
+  def test_large_picker_keeps_working_when_runtime_receipt_is_unavailable(self):
+    from openpilot.starpilot.ui import runtime_app
+
+    session = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
+    session.model_source = mock.Mock()
+    session.model_source.snapshot.side_effect = OSError("runtime receipt unavailable")
+    session.model_manager_snapshot = mock.Mock(return_value=self.data)
+    with mock.patch.object(runtime_app.cloudlog, "exception"):
+      rows = session.model_snapshot().rows
+    self.assertEqual(rows[0].key, "models:active")
+    self.assertEqual(rows[0].actions, (("Small", True), ("Big", True)))
+
+  def test_large_picker_tap_survives_metadata_refresh_but_not_action_change(self):
+    from openpilot.starpilot.ui import runtime_app
+    from openpilot.starpilot.ui.shell import ShellInput, ShellSnapshot
+
+    session = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
+    session._mode, session.selected = ShellMode.SETTINGS, Destination.DRIVING_MODEL
+    session.profile = Profile.LARGE
+    session.model_source = mock.Mock()
+    session.model_source.snapshot.return_value = ModelStatus(BUNDLED_CURRENT, None, None, ModelHealth.UNAVAILABLE, False, None, None)
+    session.model_page, session.model_filter, session.model_sort = "models:pick:small", "installed", "date"
+    session.model_manager_action = mock.Mock(return_value={"message": "Model selected for the next drive"})
+    session._on_destination_change = None
+    original = self.data | {"activeSmallModel": BUNDLED_CURRENT}
+    session.model_manager_snapshot = mock.Mock(return_value=original)
+    shown = session.model_snapshot()
+    row, = shown.rows
+    button = next(i for i, (label, enabled) in enumerate(row.actions) if label == "Use" and enabled)
+    x, y, w, h = feature_action_rects(row, feature_row_top(shown))[button]
+    snapshot = ShellSnapshot(ShellMode.SETTINGS, mock.Mock(), mock.Mock(sidebar_expanded=False), mock.Mock(),
+                             selected=Destination.DRIVING_MODEL, models=shown)
+    tap = ShellInput(Profile.LARGE, session._emit)
+    with mock.patch.object(tap.settings, "press"), mock.patch.object(tap.settings, "release"):
+      tap.press(x + w / 2, y + h / 2, 0., snapshot)
+      session.model_manager_snapshot.return_value = original | {"models": [self.small | {"communityFavorite": True}]}
+      tap.release(x + w / 2, y + h / 2, .1, snapshot)
+      session.model_manager_action.assert_called_once_with("active", {"profile": "small", "model": "small"})
+      session.model_manager_action.reset_mock()
+      for changed in (original | {"activeSmallModel": "small"}, original | {"randomizer": True}, original | {"models": []}):
+        tap.press(x + w / 2, y + h / 2, 0., snapshot)
+        session.model_manager_snapshot.return_value = changed
+        tap.release(x + w / 2, y + h / 2, .1, snapshot)
+        session.model_manager_action.assert_not_called()
+
+  def large_download_picker(self):
+    from openpilot.starpilot.ui.runtime_app import StarShellSession
+
+    session = StarShellSession.__new__(StarShellSession)
+    session._mode, session.selected, session.profile = ShellMode.SETTINGS, Destination.DRIVING_MODEL, Profile.LARGE
+    session.model_page, session.model_filter, session.model_sort = "models:catalog", "all", "date"
+    session.model_source = mock.Mock()
+    session.model_source.snapshot.return_value = ModelStatus(BUNDLED_CURRENT, None, None, ModelHealth.UNAVAILABLE, False, None, None)
+    small = self.missing | {"value": "small-download", "requiresGpu": False}
+    session.model_manager_snapshot = mock.Mock(return_value=self.data | {"models": [small, self.missing]})
+    session.model_manager_action = mock.Mock(return_value={"message": "Starting download"})
+    return session
+
+  def test_large_bulk_download_choices_and_cancel(self):
+    from openpilot.system.ui.widgets import DialogResult
+
+    session = self.large_download_picker()
+    row = next(r for r in session.model_snapshot().rows if r.key == "models:downloads")
+    tap = FeatureUiAction("action", row=row, direction=1)
+    with mock.patch("openpilot.system.ui.widgets.option_dialog.MultiOptionDialog") as dialog, \
+         mock.patch("openpilot.system.ui.lib.application.gui_app.push_widget"):
+      session._models_ui(tap)
+      self.assertEqual(dialog.call_args.args, ("Download models", ["Small models only", "Include Chestnut (external GPU)"]))
+      dialog.return_value.selection = "Small models only"
+      dialog.call_args.kwargs["callback"](DialogResult.CANCEL)
+      session.model_manager_action.assert_not_called()
+      session._models_ui(tap)
+      dialog.call_args.kwargs["callback"](DialogResult.CONFIRM)
+      session.model_manager_action.assert_called_once_with("download_all", {"allowGpuWithoutGpu": False, "smallOnly": True})
+      session.model_manager_action.reset_mock()
+      session._models_ui(tap)
+      dialog.return_value.selection = "Include Chestnut (external GPU)"
+      dialog.call_args.kwargs["callback"](DialogResult.CONFIRM)
+      session.model_manager_action.assert_called_once_with("download_all", {"allowGpuWithoutGpu": True})
+
+      session.model_manager_action.reset_mock()
+      session._models_ui(tap)
+      dialog.return_value.selection = "Small models only"
+      data = session.model_manager_snapshot.return_value
+      session.model_manager_snapshot.return_value = data | {"isOnroad": True,
+                                                            "capabilities": data["capabilities"] | {"downloadAll": False}}
+      dialog.call_args.kwargs["callback"](DialogResult.CONFIRM)
+      session.model_manager_action.assert_not_called()
+
+    session.model_manager_snapshot.return_value = data | {"downloading": True}
+    row = next(r for r in session.model_snapshot().rows if r.key == "models:downloads")
+    session._models_ui(FeatureUiAction("action", row=row, direction=0))
+    session.model_manager_action.assert_called_once_with("cancel", {})
+
+  def test_large_individual_download_waits_for_fresh_offroad(self):
+    from openpilot.starpilot.models.manager import ModelManager
+    from openpilot.starpilot.ui.tests.test_runtime_snapshot import RuntimeSnapshotAdapter, ui_fake
+
+    session = self.large_download_picker()
+    ui = ui_fake()
+    ui.started = ui.sm["deviceState"].started = False
+    ui.params.values["IsOffroad"] = "1"
+    ui.sm.put("pandaStates", [], age_ns=400_000_000)
+    session.adapter = RuntimeSnapshotAdapter(ui)
+    manager = ModelManager.__new__(ModelManager)
+    manager.download_allowed = session.adapter.model_download_allowed
+    accepted = mock.Mock(return_value={"message": "Starting download"})
+
+    def guarded(action, payload):
+      manager._require_download_allowed()
+      return accepted(action, payload)
+
+    session.model_manager_action.side_effect = guarded
+    row = next(r for r in session.model_snapshot().rows if r.key == "model:small-download")
+    tap = FeatureUiAction("action", row=row, direction=1)
+    session._models_ui(tap)
+    self.assertEqual(session.notice, "Waiting to confirm offroad status")
+    session._poll_model_download(ShellMode.SETTINGS)
+    accepted.assert_not_called()
+    ui.sm.put("pandaStates", [])
+    session._poll_model_download(ShellMode.SETTINGS)
+    accepted.assert_called_once_with("download", {"model": "small-download", "allowGpuWithoutGpu": False})
+    self.assertIsNone(session._model_download_retry)
+
+    for onroad in (False, True):
+      accepted.reset_mock()
+      ui.sm.put("pandaStates", [], age_ns=400_000_000)
+      session._models_ui(tap)
+      self.assertIsNotNone(session._model_download_retry)
+      ui.started = onroad
+      mode = ShellMode.ONROAD if onroad else ShellMode.SETTINGS
+      with mock.patch("openpilot.starpilot.ui.runtime_models.time.monotonic", return_value=session._model_download_retry[1]):
+        session._poll_model_download(mode)
+      accepted.assert_not_called()
+      self.assertIsNone(session._model_download_retry)
+      if not onroad:
+        self.assertIn("require confirmed offroad", session.notice)
 
   def test_compact_catalog_keeps_installation_and_exclusion_visible_first(self):
     session = mock.Mock()
@@ -279,9 +462,17 @@ class TestModelManager(unittest.TestCase):
       owner._action(page, "download", "missing")
       session.model_manager_action.assert_not_called()
       callback = confirm.call_args.args[2]
-      session.model_manager_snapshot.return_value = {**self.data, "isOnroad": True}
+      session.model_manager_snapshot.return_value = {**self.data, "isOnroad": True,
+                                                     "capabilities": cast(dict, self.data["capabilities"]) | {"download": False}}
       callback()
       session.model_manager_action.assert_not_called()
+
+  def test_bench_download_capability_does_not_unlock_parked_model_changes(self):
+    bench = self.data | {"isOnroad": True}
+    self.assertTrue(model_action_allowed(bench, "download", self.missing))
+    self.assertTrue(model_action_allowed(bench, "download_all"))
+    self.assertTrue(model_action_allowed(bench, "refresh_manifest"))
+    self.assertFalse(model_action_allowed(bench, "delete", self.small))
 
   def test_randomizer_disables_manual_selection_but_keeps_favorites_independent(self):
     randomized = {**self.data, "randomizer": True}

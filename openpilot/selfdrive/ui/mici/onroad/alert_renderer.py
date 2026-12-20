@@ -4,12 +4,10 @@ from typing import NamedTuple
 from openpilot.starpilot.ui.raylib import rl
 import random
 import string
-from dataclasses import dataclass
 from openpilot.cereal import messaging, log
-from opendbc.car.structs import car
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
-from openpilot.common.hardware import COMMA_HARDWARE
+from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, get_alert
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
@@ -17,13 +15,10 @@ from openpilot.system.ui.widgets.label import UnifiedLabel
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus
 
-ALERT_MARGIN = 18
+ALERT_MARGIN = 24
 
 ALERT_FONT_SMALL = 66 - 50
 ALERT_FONT_BIG = 88 - 40
-
-SELFDRIVE_STATE_TIMEOUT = 5  # Seconds
-SELFDRIVE_UNRESPONSIVE_TIMEOUT = 10  # Seconds
 
 # Constants
 ALERT_COLORS = {
@@ -31,6 +26,8 @@ ALERT_COLORS = {
   AlertStatus.userPrompt: rl.Color(255, 115, 0, 255),
   AlertStatus.critical: rl.Color(255, 0, 21, 255),
 }
+
+GUIDANCE_EVENTS = ('preLaneChangeLeft', 'preLaneChangeRight', 'laneChange', 'turnLeft', 'turnRight')
 
 TURN_SIGNAL_BLINK_PERIOD = 1 / (80 / 60)  # Mazda heartbeat turn signal BPM
 
@@ -52,16 +49,6 @@ class IconLayout(NamedTuple):
 class AlertLayout(NamedTuple):
   text_rect: rl.Rectangle
   icon: IconLayout | None
-
-
-@dataclass
-class Alert:
-  text1: str = ""
-  text2: str = ""
-  size: int = 0
-  status: int = 0
-  visual_alert: int = car.CarControl.HUDControl.VisualAlert.none
-  alert_type: str = ""
 
 
 # Pre-defined alert instances
@@ -88,6 +75,9 @@ ALERT_CRITICAL_REBOOT = Alert(
 
 
 class AlertRenderer(Widget):
+  background_width: int | None = None
+  content_inset = 0
+
   def __init__(self):
     super().__init__()
 
@@ -97,6 +87,7 @@ class AlertRenderer(Widget):
                                            letter_spacing=0.025)
 
     self._prev_alert: Alert | None = None
+    self._alert_drive_frame = None
     self._text_gen_time = 0
     self._alert_text2_gen = ''
 
@@ -120,35 +111,14 @@ class AlertRenderer(Widget):
 
   def get_alert(self, sm: messaging.SubMaster) -> Alert | None:
     """Generate the current alert based on selfdrive state."""
-    ss = sm['selfdriveState']
+    if self._alert_drive_frame != ui_state.started_frame:
+      self._alert_drive_frame = ui_state.started_frame
+      self._prev_alert = None
+      self._fade_time = None
+      self._alpha_filter.x = 0
 
-    # Check if selfdriveState messages have stopped arriving
-    if not sm.updated['selfdriveState']:
-      recv_frame = sm.recv_frame['selfdriveState']
-      time_since_onroad = time.monotonic() - ui_state.started_time
-
-      # 1. Never received selfdriveState since going onroad
-      waiting_for_startup = recv_frame < ui_state.started_frame
-      if waiting_for_startup and time_since_onroad > 10:
-        return ALERT_STARTUP_PENDING
-
-      # 2. Lost communication with selfdriveState after receiving it
-      if COMMA_HARDWARE and not waiting_for_startup:
-        ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
-        if ss_missing > SELFDRIVE_STATE_TIMEOUT:
-          if ss.enabled and (ss_missing - SELFDRIVE_STATE_TIMEOUT) < SELFDRIVE_UNRESPONSIVE_TIMEOUT:
-            return ALERT_CRITICAL_TIMEOUT
-          return ALERT_CRITICAL_REBOOT
-
-    # No alert if size is none
-    if ss.alertSize == 0:
-      return None
-
-    # Return current alert
-    ret = Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
-                visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
-    self._prev_alert = ret
-    return ret
+    return get_alert(sm, startup_alert=ALERT_STARTUP_PENDING, timeout_alert=ALERT_CRITICAL_TIMEOUT,
+                     reboot_alert=ALERT_CRITICAL_REBOOT)
 
   def will_render(self) -> tuple[Alert | None, bool]:
     alert = self.get_alert(ui_state.sm)
@@ -163,13 +133,13 @@ class AlertRenderer(Widget):
     # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
     event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
 
-    if event_name == 'preLaneChangeLeft':
+    if event_name in ('preLaneChangeLeft', 'turnLeft'):
       icon_side = IconSide.left
       txt_icon = self._txt_turn_signal_left
       icon_margin_x = 2
       icon_margin_y = 5
 
-    elif event_name == 'preLaneChangeRight':
+    elif event_name in ('preLaneChangeRight', 'turnRight'):
       icon_side = IconSide.right
       txt_icon = self._txt_turn_signal_right
       icon_margin_x = 2
@@ -205,13 +175,21 @@ class AlertRenderer(Widget):
       text_x = self._rect.x + ALERT_MARGIN
       text_width = self._rect.width - ALERT_MARGIN - self._txt_turn_signal_right.width
 
+    if self.background_width is not None and event_name in GUIDANCE_EVENTS:
+      # Keep the whole message between the driver monitor and the floating rail.
+      left_gutter, right_gutter = 104, 32
+      icon_margin_x = (left_gutter if icon_side == 'left' else right_gutter) - 20
+      icon_margin_y += 20
+      arrow_space = self._txt_turn_signal_right.width - 20
+      text_width = self._rect.width - left_gutter - right_gutter - arrow_space
+      text_x = self._rect.x + left_gutter + (arrow_space if icon_side == 'left' else 0)
     text_rect = rl.Rectangle(
       text_x,
-      self._alert_y_filter.x,
+      self._alert_y_filter.x + 6 + self.content_inset,
       text_width,
-      self._rect.height,
+      self._rect.height - 6 - self.content_inset,
     )
-    icon_layout = IconLayout(txt_icon, icon_side, icon_margin_x, icon_margin_y) if txt_icon is not None and icon_side is not None else None
+    icon_layout = IconLayout(txt_icon, icon_side, icon_margin_x, icon_margin_y + self.content_inset) if txt_icon is not None and icon_side is not None else None
     return AlertLayout(text_rect, icon_layout)
 
   def _render(self, rect: rl.Rectangle) -> bool:
@@ -286,7 +264,9 @@ class AlertRenderer(Widget):
     # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
     event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
 
-    if event_name == 'preLaneChangeLeft':
+    if self.background_width is not None and event_name in GUIDANCE_EVENTS:
+      bg_height = medium_alert_height
+    elif event_name == 'preLaneChangeLeft':
       bg_height = small_alert_height
     elif event_name == 'preLaneChangeRight':
       bg_height = small_alert_height
@@ -298,8 +278,9 @@ class AlertRenderer(Widget):
       bg_height = int(self._rect.height)
 
     solid_height = round(bg_height * 0.2)
-    rl.draw_rectangle(int(self._rect.x), int(self._rect.y), int(self._rect.width), solid_height, color)
-    rl.draw_rectangle_gradient_v(int(self._rect.x), int(self._rect.y + solid_height), int(self._rect.width),
+    width = self.background_width or int(self._rect.width)
+    rl.draw_rectangle(int(self._rect.x), int(self._rect.y), width, solid_height, color)
+    rl.draw_rectangle_gradient_v(int(self._rect.x), int(self._rect.y + solid_height), width,
                                  int(bg_height - solid_height),
                                  color, translucent_color)
 
@@ -309,7 +290,13 @@ class AlertRenderer(Widget):
     # TODO: hack
     alert_text1 = alert.text1.lower().replace('calibrating: ', 'calibrating:\n')
     # TODO: there should be a common way to determine font size based on text length to maximize rect
-    if len(alert_text1) <= 12:
+    event = alert.alert_type.partition('/')[0]
+    guidance = self.background_width is not None and event in GUIDANCE_EVENTS
+    two_lines = guidance and len(alert_text1.split()) == 2
+    if two_lines:
+      alert_text1 = alert_text1.replace(' ', '\n', 1)
+      font_size = 66 if event == "laneChange" else 76
+    elif len(alert_text1) <= 12:
       font_size = 92 - 10
     elif len(alert_text1) <= 16:
       font_size = 70
@@ -322,12 +309,15 @@ class AlertRenderer(Widget):
     color = rl.Color(255, 255, 255, int(255 * 0.9 * self._alpha_filter.x))
 
     text1_y_offset = 11 if font_size >= 70 else 4
+    if two_lines:
+      text1_y_offset -= round((66 - font_size) * 0.8)
     text_rect1 = rl.Rectangle(
       alert_layout.text_rect.x,
       alert_layout.text_rect.y - text1_y_offset,
       alert_layout.text_rect.width,
       alert_layout.text_rect.height,
     )
+    self._alert_text1_label.set_line_height(1.12 * 66 / font_size if two_lines else 0.86)
     self._alert_text1_label.set_text(alert_text1)
     self._alert_text1_label.set_text_color(color)
     self._alert_text1_label.set_font_size(font_size)
@@ -352,12 +342,15 @@ class AlertRenderer(Widget):
         small_font_size = 36
       else:
         small_font_size = 40
-      text_rect2 = rl.Rectangle(
-        alert_layout.text_rect.x,
-        last_line_h,
-        alert_layout.text_rect.width,
-        alert_layout.text_rect.height - last_line_h
-      )
+      # Below the arrow the confirmation can use the rest of the HUD.
+      x, width = alert_layout.text_rect.x, alert_layout.text_rect.width
+      if guidance and last_line_h >= self._rect.y + 130:
+        if icon_side == 'left':
+          width += x - self._rect.x - ALERT_MARGIN
+          x = self._rect.x + ALERT_MARGIN
+        else:
+          width = self._rect.x + self._rect.width - ALERT_MARGIN - x
+      text_rect2 = rl.Rectangle(x, last_line_h, width, self._rect.y + self._rect.height - last_line_h)
       color = rl.Color(255, 255, 255, int(255 * 0.65 * self._alpha_filter.x))
 
       self._alert_text2_label.set_text(alert_text2)

@@ -2,15 +2,17 @@ name: Galaxy phone bridge
 
 on:
   push:
-    branches: [Dom, StarPilot, stable, testing, dev, secretgood-ios-integration]
+    branches: [Dom, StarPilot, stable, dev, secretgood-ios-integration]
     paths:
       - 'openpilot/starpilot/galaxy_bluetooth/**'
       - '.github/workflows/galaxy-phone-bridge.yaml'
   pull_request:
+    branches-ignore: [stable]
     paths:
       - 'openpilot/starpilot/galaxy_bluetooth/**'
       - '.github/workflows/galaxy-phone-bridge.yaml'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

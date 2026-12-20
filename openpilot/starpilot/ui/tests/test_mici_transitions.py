@@ -159,6 +159,7 @@ def camera(monkeypatch):
   monkeypatch.setattr(cameraview.rl, 'unload_shader', lambda shader: events.append(('shader', shader.id)))
   monkeypatch.setattr(cameraview.rl, 'get_time', lambda: 1.0)
   view = object.__new__(cameraview.CameraView)
+  view._use_egl = True
   view.close = Mock()
   view._name = 'camerad'
   view._stream_type = cameraview.VisionStreamType.VISION_STREAM_NARROW_ROAD
@@ -170,11 +171,16 @@ def camera(monkeypatch):
   view._switching = True
   view.frame = NS(owner=view.client)
   view.available_streams = [view._stream_type, view._target_stream_type]
-  view.texture_y = NS(id=1)
-  view.texture_uv = NS(id=2)
+  view.texture_y = base_cameraview.rl.Texture()
+  view.texture_y.id = 1
+  view.texture_uv = base_cameraview.rl.Texture()
+  view.texture_uv.id = 2
   monkeypatch.setattr(view, 'egl_images', {0: 'old-image'}, raising=False)
-  view.shader = NS(id=3)
-  view.egl_texture = NS(id=4)
+  view.shader = base_cameraview.rl.Shader()
+  view.shader.id = 3
+  view._software_renderer = False
+  view.egl_texture = base_cameraview.rl.Texture()
+  view.egl_texture.id = 4
   view._texture_needs_update = False
   view.last_connection_attempt = 99.0
   view._draw_placeholder = Mock()
@@ -230,3 +236,53 @@ def test_closed_camera_is_not_reopened_by_later_transition(camera):
   assert c.view.client is None
   assert c.created == []
   assert c.events == after_close
+
+
+def test_compact_home_wakes_once_when_visible_and_after_a_long_ignition_stop(monkeypatch):
+  from openpilot.starpilot.ui import runtime_shell_page as shell
+  from openpilot.starpilot.ui.presentation import Profile
+  from openpilot.starpilot.ui.shell import ShellMode
+
+  clock = [0.]
+  from openpilot.starpilot.ui.umbra.umbra_motion import END, layers
+
+  monkeypatch.setattr(shell.rl, 'get_time', lambda: clock[0])
+  monkeypatch.setattr(shell.time, 'monotonic', lambda: clock[0])
+  session = Mock(profile=Profile.COMPACT)
+  alerts = Mock(rect=shell.rl.Rectangle(0, 0, 100, 48))
+  page = shell.StarShellPage(session, ShellMode.HOME, alerts_pill=alerts)
+  visible = shell.rl.Rectangle(0, 0, 536, 240)
+  off_center = shell.rl.Rectangle(100, 0, 536, 240)
+
+  def render(rect):
+    page._render(rect)
+    return layers(session.view.home.umbra_elapsed)
+
+  assert render(off_center) == (0, 0, 0)
+  clock[0] = 1.
+  assert render(visible) == (0, 0, 0)
+  assert alerts.render.call_count == 2
+  clock[0] += .2
+  body, icons, logo = render(visible)
+  assert 0 < body < 255 and icons == logo == 0
+  clock[0] += .4
+  body, icons, logo = render(visible)
+  assert body == 255 and 0 < icons < 255 and logo == 0
+  clock[0] += .5
+  body, icons, logo = render(visible)
+  assert body == icons == 255 and 0 < logo < 255
+
+  clock[0] += END
+  page.update_home_ignition(True)
+  assert render(visible) == (255, 255, 255)
+  page.update_home_ignition(False)
+  clock[0] += 119.
+  page.update_home_ignition(True)
+  assert render(visible) == (255, 255, 255)
+
+  page.update_home_ignition(False)
+  clock[0] += 120.
+  page.update_home_ignition(True)
+  assert render(off_center) == (0, 0, 0)
+  assert render(visible) == (0, 0, 0)
+  assert alerts.render.call_count == 9

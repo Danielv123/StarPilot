@@ -79,6 +79,22 @@ class TestFastUpdate(unittest.TestCase):
     arguments.update(kwargs)
     return owner.fast_update(self.repo, 'Dom', **arguments)
 
+  def test_selected_downloaded_version_installs_without_contacting_origin(self):
+    self.git(self.repo, 'fetch', 'origin', 'Dom')
+    self.git(self.repo, 'update-ref', 'refs/starpilot/recent/Dom', self.target)
+    self.git(self.repo, 'update-ref', f'refs/starpilot/downloaded/Dom/{self.target}', self.target)
+    self.git(self.repo, 'remote', 'set-url', 'origin', str(Path(self.temp.name) / 'offline-missing-remote'))
+    self.assertEqual(self.update(selected_commit=self.target), 'reboot-requested')
+    self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
+
+  def test_selected_downloaded_version_can_be_installed_from_a_separate_cache_offline(self):
+    cache = Path(self.temp.name) / 'downloaded'
+    self.git(Path(self.temp.name), 'clone', '--no-local', str(self.remote), str(cache))
+    self.git(cache, 'update-ref', f'refs/starpilot/downloaded/Dom/{self.target}', self.target)
+    self.git(self.repo, 'remote', 'set-url', 'origin', str(Path(self.temp.name) / 'offline-missing-remote'))
+    self.assertEqual(self.update(selected_commit=self.target, cache_paths=(cache,)), 'reboot-requested')
+    self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
+
   def legacy_release(self, branch='Dom', version='6.7.9'):
     self.git(self.repo, 'checkout', '-b', 'SecretGoodStarPilot')
     self.git(self.remote, 'rm', 'upstream-sync.json')
@@ -97,6 +113,32 @@ class TestFastUpdate(unittest.TestCase):
     if branch != 'Dom':
       self.git(self.remote, 'branch', branch)
     return self.target
+
+  def test_official_mirror_fallback_fetches_and_validates_real_git_objects(self):
+    from openpilot.starpilot.software.update_sources import GITHUB, GITLAB
+
+    self.git(self.repo, 'remote', 'set-url', 'origin', GITHUB)
+    probes = []
+    fetches = []
+
+    def run(command, cwd, **kwargs):
+      if 'fetch' in command:
+        fetches.append(command)
+      if 'ls-remote' in command:
+        host = command[command.index('--heads') + 1]
+        probes.append(host)
+        if host == GITHUB:
+          raise subprocess.CalledProcessError(128, command)
+        return f"{self.target}\trefs/heads/Dom\n"
+      local_route = f'url.{self.remote.as_uri()}.insteadOf={GITHUB}'
+      command = [local_route if arg == f'url.{GITLAB}.insteadOf={GITHUB}' else arg for arg in command]
+      return owner.run(command, cwd, **kwargs)
+
+    self.assertEqual(self.update(run=run), 'reboot-requested')
+    self.assertEqual(probes, [GITHUB, GITLAB])
+    self.assertIn('--depth=1', fetches[0])
+    self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
+    self.assertEqual(self.git(self.repo, 'remote', 'get-url', 'origin'), GITHUB)
 
   def test_legacy_channels_return_without_manifest_or_build_receipt(self):
     for branch in ('Dom', 'StarPilot', 'stable', 'testing'):
@@ -191,6 +233,19 @@ class TestFastUpdate(unittest.TestCase):
     with self.assertRaises(ValueError):
       self.update()
     self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.previous)
+
+  def test_emergency_fast_update_keeps_official_origin_and_rejects_stale_head(self):
+    from openpilot.starpilot.software.update_sources import GITHUB
+
+    self.git(self.repo, 'remote', 'set-url', 'origin', GITHUB)
+    with patch.object(owner, 'update_source', return_value=(self.remote.as_uri(), '', True)):
+      self.assertEqual(self.update(), 'reboot-requested')
+      self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
+      self.git(self.remote, 'reset', '--hard', self.previous)
+      with self.assertRaisesRegex(owner.FastUpdateError, 'no verified forward update'):
+        self.update()
+    self.assertEqual(self.git(self.repo, 'remote', 'get-url', 'origin'), GITHUB)
+    self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
 
   def test_recent_listing_preserves_installed_state_and_rollback_receipt(self):
     self.git(self.repo, 'update-ref', 'refs/starpilot/previous', self.previous)
@@ -326,6 +381,7 @@ class TestFastUpdate(unittest.TestCase):
       'update_ready': lambda self, manager_offroad: manager_offroad and self.allowed() and self.effective() is False,
       'close': lambda self: None})()
     updater = updated.Updater.__new__(updated.Updater)
+    updater._physical_source = None
     updater.params = params
     finalized = Path(self.temp.name) / 'finalized'
     finalized.mkdir()
@@ -342,7 +398,16 @@ class TestFastUpdate(unittest.TestCase):
       patch.object(evidence, 'PhysicalSource', return_value=source),
       patch.object(production.time, 'sleep'),
     ):
-      result = updater.fast_update('Dom', self.previous)
+      (self.repo / 'conflict').write_text('local')
+      (self.remote / 'conflict').write_text('published')
+      self.git(self.remote, 'add', 'conflict')
+      self.receipt_commit()
+      self.target = self.git(self.remote, 'rev-parse', 'HEAD')
+      with self.assertRaises(production.UntrackedConflict):
+        updater.fast_update('Dom', self.previous)
+      self.assertTrue(marker.exists())
+      result = updater.fast_update('Dom', self.previous, retry_conflict=True)
+    self.assertEqual((self.repo / 'conflict').read_text(), 'published')
     self.assertEqual(result, 'reboot-requested')
     self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.target)
     self.assertFalse(marker.exists())
@@ -690,6 +755,51 @@ class TestFastUpdate(unittest.TestCase):
       self.update()
     self.assertEqual((self.repo / 'new-model').read_bytes(), b'model')
     self.assertFalse(self.invalidations)
+
+  def test_confirmed_collision_backs_up_only_the_conflict(self):
+    local = self.repo / 'new-model'
+    local.write_bytes(b'private')
+    (self.repo / 'other').write_bytes(b'keep')
+    (self.remote / 'new-model').write_bytes(b'upstream')
+    self.git(self.remote, 'add', 'new-model')
+    self.receipt_commit()
+    with self.assertRaises(owner.UntrackedConflict) as warning:
+      self.update()
+    self.assertEqual(self.update(approved_conflict=warning.exception), 'reboot-requested')
+    self.assertEqual(local.read_bytes(), b'upstream')
+    self.assertEqual((self.repo / 'other').read_bytes(), b'keep')
+    backup, = self.repo.parent.glob('starpilot-update-backup-*')
+    self.assertEqual((backup / 'new-model').read_bytes(), b'private')
+
+  def test_changed_conflict_set_requires_another_confirmation(self):
+    for name in ('a', 'b'):
+      (self.remote / name).write_text('upstream')
+    self.git(self.remote, 'add', 'a', 'b')
+    self.receipt_commit()
+    (self.repo / 'a').write_text('local')
+    with self.assertRaises(owner.UntrackedConflict) as warning:
+      self.update()
+    (self.repo / 'b').write_text('later')
+    with self.assertRaises(owner.UntrackedConflict) as changed:
+      self.update(approved_conflict=warning.exception)
+    self.assertEqual(changed.exception.paths, ('a', 'b'))
+    self.assertEqual((self.repo / 'b').read_text(), 'later')
+    self.assertFalse(self.invalidations)
+
+  def test_failed_confirmed_install_restores_colliding_file(self):
+    local = self.repo / 'new-file'
+    local.write_text('private')
+    (self.remote / 'new-file').write_text('upstream')
+    self.git(self.remote, 'add', 'new-file')
+    self.receipt_commit()
+    with self.assertRaises(owner.UntrackedConflict) as warning:
+      self.update()
+    def mock_restart_failure(_):
+      raise RuntimeError('restart refused')
+    with self.assertRaisesRegex(RuntimeError, 'restart refused'):
+      self.update(approved_conflict=warning.exception, sleep=mock_restart_failure)
+    self.assertEqual(local.read_text(), 'private')
+    self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), self.previous)
 
   def test_ignored_model_cache_is_not_scanned_or_removed(self):
     self.git(self.repo, 'config', 'core.excludesFile', str(self.repo / '.git/local-ignore'))

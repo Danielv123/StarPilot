@@ -1,13 +1,20 @@
 """One Pair phone button beside the Bluetooth controls: the StarPilot app and phone music pair in one window."""
+from __future__ import annotations
+
 import base64
 import datetime
 import json
 import threading
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from openpilot.starpilot.galaxy_bluetooth.bootstrap import retry_setup, setup_status
 from openpilot.starpilot.galaxy_bluetooth.bridge import claim
 from openpilot.starpilot.galaxy_bluetooth.bridge.pairing import app_only, remove_by_address, remove_phone
+
+if TYPE_CHECKING:
+  from openpilot.system.ui.widgets import Widget
 
 ACTION = '/api/bluetooth/action'
 STATUS = '/api/bluetooth/status'
@@ -150,8 +157,10 @@ class PhoneWindow:
       status, data = 0, {}
     if status == 200:
       self.adapter = str(data.get('adapterName') or self.adapter)[:80]
-      pairing = data.get('pairing') if isinstance(data.get('pairing'), dict) else {}
-      prompt = pairing.get('prompt') if isinstance(pairing.get('prompt'), dict) else {}
+      pairing = data.get('pairing')
+      pairing = pairing if isinstance(pairing, dict) else {}
+      prompt = pairing.get('prompt')
+      prompt = prompt if isinstance(prompt, dict) else {}
       self.code = str(prompt.get('value') or '') if prompt.get('kind') == 'confirmation' and prompt.get('displayOnly') else ''
       if pairing.get('incoming') and pairing.get('state') == 'paired':
         self.music = str(pairing.get('name') or 'Phone')[:40]
@@ -202,7 +211,7 @@ def message_lines(view, bridge=READY):
   return lines
 
 
-def PairPhone(allowed):
+def _default_pair_phone(allowed):
   from openpilot.starpilot.ui.raylib import rl
   from openpilot.common.hardware import HARDWARE
   from openpilot.selfdrive.ui.ui_state import device
@@ -327,3 +336,6 @@ def large_phone_rows(allowed):
                               callback=lambda result: forget_app_only(allowed) if result == DialogResult.CONFIRM else None)),
                             enabled=lambda: permitted(allowed)))
   return rows
+
+
+PairPhone: Callable[[Callable[[], bool]], Widget] = _default_pair_phone

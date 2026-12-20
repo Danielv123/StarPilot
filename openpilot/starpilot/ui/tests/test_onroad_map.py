@@ -12,19 +12,28 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
+from openpilot.common.test import require_value
 from openpilot.starpilot.navigation.offline_roads import TileStore
 from openpilot.starpilot.navigation.road_tiles import (
   DATA_ZOOM, EXTENT, MAJOR, MINOR, MOTORWAY, STREET, TileKey, decode_road_tile, encode_road_tile, lat_lon, world_xy,
 )
+from openpilot.starpilot.ui.render_target import load_render_target
 from openpilot.starpilot.ui.onroad_map import (
   CAR_ANCHOR, HEADING_DEADBAND_DEG, MAX_TURN_DEG_S, ZOOM_FAST_M_PER_PX, ZOOM_SLOW_M_PER_PX, CanvasRequest, MapFix, MapInput, MapOverlay, TileReader,
-  build_canvas, line_strip, route_guidance, snap_to_route, split_route, zoom_for_speed, zoom_target,
+  build_canvas, downsample_guidance, line_strip, route_guidance, snap_to_route, split_route, zoom_for_speed, zoom_target,
 )
 from openpilot.starpilot.system.starport.tests import test_gpu_nv12
 
 gl = test_gpu_nv12.gpu  # the shared GL context fixture, under this module's name
 
 CENTER = (36.1147, -115.1728)
+
+
+def test_downsample_guidance_matches_flipped_rgba_box_filter():
+  pixels = np.random.default_rng(1).integers(0, 256, size=(14, 22, 4), dtype=np.uint8)[::-1]
+  pixels[:2, :2] = 255
+  expected = pixels.reshape(7, 2, 11, 2, 4).mean(axis=(1, 3), dtype=np.float32)
+  np.testing.assert_array_equal(downsample_guidance(pixels, 7, 11), expected, strict=True)
 
 
 def test_line_strip_joins_lines_with_degenerate_triangles():
@@ -49,7 +58,7 @@ def test_line_strip_culls_offscreen_lines_and_caps_spikes():
 def test_split_route_at_the_car():
   route = np.array([[0, 0], [0, 10], [10, 10]], float)
   done, ahead = split_route(route, (0.5, 4.0))
-  assert done.tolist() == [[0, 0], [0, 4]] and ahead.tolist() == [[0, 4], [0, 10], [10, 10]]
+  assert require_value(done).tolist() == [[0, 0], [0, 4]] and require_value(ahead).tolist() == [[0, 4], [0, 10], [10, 10]]
   assert split_route(None, (0, 0)) == (None, None)
 
 
@@ -277,7 +286,7 @@ def render_overlay(rl, tmp_path, bearing, width=560, height=420, opacity=1.0, ro
     rl.clear_background(rl.Color(70, 90, 70, 255))          # stands in for the camera
     overlay.draw(rl.Rectangle(0, 0, width, height), opacity)
     rl.end_texture_mode()
-    image = rl.load_image_from_texture(target.texture)
+    image = load_render_target(target)
     rl.image_flip_vertical(image)
     pixels = np.frombuffer(image.data[:width * height * 4], np.uint8).reshape(height, width, 4).copy()
     rl.unload_image(image)
@@ -383,10 +392,10 @@ def test_map_feed_uses_navigation_gps_choice_with_car_fallback(monkeypatch):
   assert feed.read().fix is None
   sm.put("starpilotCarState", now - 200_000_000, latitude=36.2)
   fix = feed.read().fix
-  assert fix.latitude == 36.2 and fix.monotonic == (now - 200_000_000) / 1e9, "the car's GPS when no receiver has a fix"
+  assert require_value(fix).latitude == 36.2 and require_value(fix).monotonic == (now - 200_000_000) / 1e9, "the car's GPS when no receiver has a fix"
   sm.put("gpsLocationExternal", now - 100_000_000, latitude=36.3, bearingAccuracyDeg=200.0)
   fix = feed.read().fix
-  assert fix.latitude == 36.3 and fix.bearing is None, "a receiver wins; an unusable heading is dropped"
+  assert require_value(fix).latitude == 36.3 and require_value(fix).bearing is None, "a receiver wins; an unusable heading is dropped"
   nav = sm.ns(version=2, enabled=True, status="guiding", frameMonoTime=now, destinationName="Home",
               instruction=sm.ns(distanceMeters=120.0), route=[sm.ns(latitude=36.1, longitude=-115.1)])
   published = {"starpilotNavigation": sm.ns(navigation=nav)}
@@ -668,7 +677,8 @@ def guidance_overlay(tmp_path, monkeypatch, clock):
                "draw_rectangle", "draw_texture_pro", "rl_push_matrix", "rl_pop_matrix", "rl_translatef", "rl_rotatef",
                "rl_scalef", "draw_triangle_strip", "draw_circle_v", "draw_triangle"):
     monkeypatch.setattr(onroad_map.rl, name, lambda *args: None)
-  overlay._canvas = object()
+  overlay._canvas = onroad_map.rl.RenderTexture()
+  overlay._guidance = onroad_map.rl.RenderTexture()
   return overlay, route, builds
 
 
@@ -828,6 +838,18 @@ def test_map_rotation_ignores_heading_wobble_and_turns_gently(tmp_path):
     overlay.close()
 
 
+def test_north_up_keeps_the_map_still_and_centers_the_car(tmp_path):
+  overlay = MapOverlay(tmp_path)
+  try:
+    overlay._advance(MapInput(MapFix(*CENTER, 120., 15., 100.)), 100.)
+    assert (overlay._rotation, overlay._anchor) == (120., CAR_ANCHOR)
+    overlay.north_up = True
+    assert (overlay._rotation, overlay._anchor) == (0., .5)
+    assert overlay._bearing == 120., "the car marker keeps its real heading"
+  finally:
+    overlay.close()
+
+
 def test_map_stays_still_along_a_kinked_straight_route(tmp_path):
   from openpilot.starpilot.navigation.road_tiles import meters_per_tile
   overlay = MapOverlay(tmp_path)
@@ -945,7 +967,7 @@ def test_google_tiles_line_up_with_the_car_and_heading(gl, tmp_path):
     rl.clear_background(rl.Color(0, 0, 0, 255))
     overlay.draw(rl.Rectangle(0, 0, width, height), 1.0)
     rl.end_texture_mode()
-    image = rl.load_image_from_texture(target.texture)
+    image = load_render_target(target)
     rl.image_flip_vertical(image)
     pixels = np.frombuffer(image.data[:width * height * 4], np.uint8).reshape(height, width, 4).copy()
     rl.unload_image(image)

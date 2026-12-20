@@ -18,7 +18,7 @@ from openpilot.starpilot.flm.offroad_cache import AssessmentCache, MAX_CHECKPOIN
 from openpilot.starpilot.flm.offroad_checks import qualify
 from openpilot.starpilot.flm.offroad_processor import analyze_latest, CompletedAssessment
 from openpilot.starpilot.flm.offroad_route import latest_route, logger_marker, route_inventory, source_revisions, RouteInputError, LOCAL_ID
-from openpilot.starpilot.flm.offroad_runtime import current_configuration as _current_configuration
+from openpilot.starpilot.flm.offroad_runtime import current_configuration as _current_configuration, VehicleIdentityUnavailable
 from openpilot.starpilot.flm.offroad_store import RouteScope, RouteStorage, KEY, MAX_BYTES, MAX_ROUTE_STEP, NAMESPACE
 from openpilot.starpilot.flm.offroad_surface import REVISION, current_revision, revision_for_manual
 from openpilot.starpilot.flm.offroad_tracking import TrackingEstimate, compare_observed
@@ -29,6 +29,7 @@ from openpilot.starpilot.flm.offroad_route import RouteInputCancelled
 POLICY = 'bounded_provisional_next_drive_v1'
 RECORDED_ASSESSOR = analyze_latest
 MAX_TRIAL_SEGMENTS = 4096
+MAX_REFRESH_POINTS = 150_000
 ZERO = dict.fromkeys(NAMES, 0.0)
 from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, LEGACY_KEYS
 
@@ -43,6 +44,7 @@ SETTINGS = tuple(
       'OpenpilotEnabledToggle',
       'SafeMode',
       'TurnAssist',
+      'SteeringDelayPreferences',
       *LEGACY_KEYS,
       KEY,
     )
@@ -380,6 +382,44 @@ def neutral_native_review(outcome, checks):
   )
 
 
+def observed_profile_reports(assessment, root, current, scope, params, *, selector, raw_observed, permitted):
+  from openpilot.starpilot.flm.offroad_stable_bridge import StableRouteSelector
+
+  reports = []
+
+  for context, source in raw_observed:
+    # A diagnostic identity uses a different context key from the native
+    # windows, even when their source times overlap. Keep its reread and
+    # caches separate; diagnostics cannot invalidate native input roles.
+    observed_selector = StableRouteSelector(assessment, root, current, scope, permitted=permitted)
+    observed_selector.spans, observed_selector.contexts = {}, {}
+    observed_selector.include_observations(context, source['windows'])
+    proof = observed_selector.observe(tuple(w['identity'] for w in source['windows']))
+    proof['coordinate_candidates'] = [
+      candidate for candidate in proof['coordinate_candidates']
+      if all(source['coordinate_baselines'].get(name) == current[name] for name, target in candidate['values'].items() if target != current[name])
+    ]
+    reports.append(dict(
+      proof, source_coordinate_baselines=source['coordinate_baselines'],
+      original_metadata_missing_rows=source['missing_metadata_rows'], diagnostic_tracking_only=True,
+    ))
+  for group in assessment.groups:
+    metadata = group['original_metadata']
+    baseline = _recorded_values(metadata)
+    if baseline is None or recorded_source_contract(assessment.cp, metadata, scope, params) is None:
+      continue
+    observed = group.get('observed_original_windows', ())
+    source_selector = selector
+    if baseline != current:
+      source_selector = StableRouteSelector(assessment, root, baseline, scope, permitted=permitted)
+      source_selector.rows = selector.rows
+    if observed:
+      proof = source_selector.observe(tuple(w['identity'] for w in observed))
+      selector.rows = source_selector.rows
+      reports.append(dict(proof, source_baseline=baseline))
+  return reports
+
+
 def recorded_recommendations(assessment, previous, report):
   """Publish original candidates independently of automatic qualification.
 
@@ -491,6 +531,57 @@ def input_coverage(cohort):
   return cohort['whole_windows'] * min(references) ** 2
 
 
+def _candidate_order(choice):
+  group, cohort, proposal = choice
+  # Prefer a direct correction when independent sections both show notchy
+  # curves. Use original coverage to order the remaining choices.
+  return (proposal.get('notchy_curve_quieting') is not True, -input_coverage(cohort), -cohort['whole_windows'],
+          cohort['cohort'], group['original_context_sha256'])
+
+
+def _save_route_trial(params, cp, trial, *, expected, authorized):
+  storage = RouteStorage(params)
+  from openpilot.starpilot.flm.offroad_store import MAX_SCOPES, validate_row
+
+  scope = validate_row(trial)
+  document = decode(expected)
+  rows = document.get(NAMESPACE, {})
+  if scope.key() in rows or not any(trial['previous'].values()):
+    return storage.save(trial, expected=expected, authorized=authorized)
+  # Derive the first rollback map from the actual saved settings, not the trial.
+  if trial['state'] != 'ready_for_next_drive' or trial['sequence'] != 1:
+    return False
+
+  from openpilot.starpilot.flm.learned_lifecycle import encode
+  from openpilot.starpilot.flm.manual_coordinates import selected_manual
+  from openpilot.starpilot.flm.runtime_adapter_registry import car_params_digest
+  from openpilot.starpilot.saved_document import commit_exact
+
+  if car_params_digest(cp) != scope.cp_sha256:
+    return False
+  manual = selected_manual(cp, params)
+  if (manual is None or trial['previous'] != (ZERO | manual.starting_values)
+      or any(trial['values'][name] != trial['previous'][name] for name in manual.locked)):
+    return False
+
+  def permitted():
+    return (storage.directory == Path(params.get_param_path(KEY)).parent.resolve()
+            and storage.directory.stat().st_uid == os.geteuid() and authorized() and selected_manual(cp, params) == manual)
+
+  if not permitted() or read_saved(params, KEY, MAX_BYTES) != (expected, True):
+    return False
+  if len(rows) >= MAX_SCOPES:
+    from openpilot.starpilot.flm.offroad_saved_history import SavedHistory
+
+    SavedHistory(params).preserve(expected)
+    del rows[min(rows, key=lambda key: (rows[key]['completed_wall_ns'], key))]
+  rows[scope.key()] = trial
+  desired = encode(dict(document, version=3, fullSurfaces=document.get('fullSurfaces', {}), routeSurfaces=rows))
+  result = commit_exact(params, key=KEY, max_bytes=MAX_BYTES, raw=desired, expected=expected,
+                        authorized=permitted, temp_prefix='.route-steering-')
+  return result.committed and result.verified
+
+
 def _input_spans(group, cohort, ids):
   name = 'qualification_original_windows' if 'qualification_roles' in cohort else 'selected_original_windows'
   return {
@@ -523,6 +614,7 @@ def newer_original_refusal(cache, receipt, scope, values):
 def recent_findings(cache, results, display):
   """Keep compatible provisional findings; never merge save decisions or evidence counts."""
   from openpilot.starpilot.flm.offroad_surface import route_bounds, route_values
+  from openpilot.starpilot.flm.review_settings import same_review_controller
 
   latest = results[0]
   if latest.get('status') not in ('collecting', 'ready_for_next_drive', 'accepted_after_drive', 'retained_after_drive', 'rolled_back'):
@@ -543,27 +635,40 @@ def recent_findings(cache, results, display):
     stamp = receipt.get('last_intact_wall_ns') if partial else receipt.get('completed_wall_ns')
     if type(stamp) is not int or stamp <= 0:
       raise ValueError('Original recent-drive chronology required')
-    return scope, partial, stamp
+    vehicle = assessment.get('vehicle', value.get('vehicle'))
+    if vehicle is not None and value.get('vehicle') != vehicle:
+      raise ValueError('Recent finding vehicle fingerprint changed')
+    return scope, partial, stamp, assessment.get('review_settings_sha256'), vehicle
 
   try:
-    current_scope, _, _ = source(latest)
-    current = route_values(latest['configured_values']) if 'configured_values' in latest else (
-      ZERO if latest.get('saved_adjustments') == 0 else None
-    )
+    current_scope, _, _, current_settings, current_vehicle = source(latest)
+    if 'configured_values' in latest:
+      current = route_values(latest['configured_values'])
+    elif 'review_values' in latest:
+      current = route_values(latest['review_values'])
+    else:
+      current = ZERO if latest.get('saved_adjustments') == 0 else None
   except (KeyError, OSError, TypeError, ValueError):
     return display
   if current is None:
     return display
+
+  def is_compatible(scope, settings, vehicle):
+    if current_vehicle is not None and vehicle is not None and vehicle != current_vehicle:
+      return False
+    return scope == current_scope or (type(settings) is str and len(settings) == 64 and not settings.strip('0123456789abcdef')
+      and settings == current_settings and same_review_controller(scope, current_scope, same_fingerprint=bool(vehicle and vehicle == current_vehicle)))
+
   compatible = []
   for index, value in enumerate(results[:MAX_CHECKPOINTS + 1]):
     try:
-      scope, partial, stamp = source(value)
+      scope, partial, stamp, settings, vehicle = source(value)
     except (KeyError, OSError, TypeError, ValueError):
       continue
-    if scope == current_scope:
+    if is_compatible(scope, settings, vehicle):
       compatible.append((stamp, index, partial, value))
-  found, origins, blocked, seen = {}, {}, set(), set()
-  for _, _, partial, value in sorted(compatible, key=lambda row: (-row[0], row[1])):
+  found, origins, assessments, blocked, seen = {}, {}, {}, set(), set()
+  for _, _, _partial, value in sorted(compatible, key=lambda row: (-row[0], row[1])):
     if value['source_sha256'] in seen:
       continue
     if len(seen) >= MAX_CHECKPOINTS:
@@ -580,6 +685,20 @@ def recent_findings(cache, results, display):
           or type(row.get('baseline')) not in (int, float) or row['baseline'] != current[name]
           or type(row.get('reason')) is not str or len(row['reason']) > 240):
         continue
+      try:
+        provenance = value.get('recommendation_assessments', ())
+        links = [link for link in provenance if type(link) in (list, tuple) and len(link) == 3 and link[0] == name]
+        if len(links) > 1:
+          continue
+        routes = dict(value.get('recommendation_sources', ()))
+        origin = dict(value, assessment_sha256=links[0][1], source_sha256=links[0][2], completed_route=routes[name]) if links else value
+        if links:
+          origin['partial_drive'] = cache.get(links[0][1])['kind'] == 'partial_assessment'
+        origin_scope, origin_partial, _, origin_settings, origin_vehicle = source(origin)
+        if not is_compatible(origin_scope, origin_settings, origin_vehicle):
+          continue
+      except (KeyError, OSError, TypeError, ValueError):
+        continue
       target = row.get('target')
       if target is None or row.get('reason') in (
         'conflicting_recorded_candidates', 'heldout_profile_does_not_support_training_step', 'controller_checks_did_not_support_change'
@@ -594,13 +713,13 @@ def recent_findings(cache, results, display):
       if name in found and (found[name]['target'] - current[name]) * (target - current[name]) < 0:
         blocked.add(name)
       elif name not in found:
-        found[name] = dict(row, reason='partial_drive_provisional_only') if partial else dict(row)
-        origins[name] = value['completed_route']
+        found[name] = dict(row, reason='partial_drive_provisional_only') if origin_partial else dict(row)
+        origins[name] = origin['completed_route']
+        assessments[name] = [name, origin['assessment_sha256'], origin['source_sha256']]
   rows = [found[name] for name in NAMES if name in found and name not in blocked]
-  if rows == display.get('recommendations', []) and all(origins[row['parameter']] == display.get('completed_route') for row in rows):
-    return display
   return dict(display, recommendations=rows, recommendation_count=len(rows),
-              recommendation_sources=[[row['parameter'], origins[row['parameter']]] for row in rows])
+              recommendation_sources=[[row['parameter'], origins[row['parameter']]] for row in rows],
+              recommendation_assessments=[assessments[row['parameter']] for row in rows])
 
 
 def reported_checkpoint(cache, results):
@@ -681,6 +800,7 @@ class OffroadWorker:
     on_analysis=None,
     on_assessment=None,
     on_recommendations=None,
+    on_progress=None,
     prior_provider=None,
     stable_prior_provider=None,
   ):
@@ -689,6 +809,7 @@ class OffroadWorker:
     self.permitted, self.assessor, self.checker, self.scope_for = permitted, assessor, checker, scope_for
     self.source_revision = _assessment_source_revision()
     self.pending_input = None
+    self._refresh_recording = None
     self.pending_latest = None
     self.pending_logger = None
     self.skipped_routes = []
@@ -696,6 +817,7 @@ class OffroadWorker:
     self.on_analysis = on_analysis
     self.on_assessment = on_assessment
     self.on_recommendations = on_recommendations
+    self.on_progress = on_progress
     self.prior_provider = prior_provider
     self.stable_prior_provider = stable_prior_provider
     self.evidence_bank = None
@@ -705,6 +827,10 @@ class OffroadWorker:
       self.evidence_bank = EvidenceBank(self.cache.directory)
 
   def _history_identity(self, cp):
+    try:
+      scope = self.scope_for(cp, self.params)
+    except VehicleIdentityUnavailable:
+      return None
     settings = []
     for key in SETTINGS:
       if key == KEY:
@@ -713,7 +839,11 @@ class OffroadWorker:
       if not okay:
         raise ValueError('Unreadable evidence history setting')
       settings.append((key, None if raw is None else hashlib.sha256(raw).hexdigest()))
-    return _digest((self.scope_for(cp, self.params).document(), settings))
+    return _digest((scope.document(), settings))
+
+  def _review_settings(self, cp):
+    from openpilot.starpilot.flm.review_settings import review_settings
+    return review_settings(cp, self.params)
 
   def _snapshot(self, route):
     values = []
@@ -722,6 +852,10 @@ class OffroadWorker:
       if not okay:
         raise ValueError('Unreadable automatic tuning setting')
       values.append((key, None if raw is None else hashlib.sha256(raw).hexdigest()))
+    # Registration recovery/change must invalidate an old review checkpoint,
+    # without turning an unreadable optional identity into a corrupt recording.
+    device, readable = read_saved(self.params, 'DongleId', 128)
+    values.append(('device_registration', (readable, None if device is None else hashlib.sha256(device).hexdigest())))
     return _digest((POLICY, self.source_revision, route, source_revisions(self.root, route), values))
 
   def _skip_route(self, route_id, reason):
@@ -769,6 +903,14 @@ class OffroadWorker:
       result.update(recorded)
     if self.evidence_bank is not None:
       result['evidence_revision'] = self.evidence_bank.revision()
+    if 'assessment_sha256' not in result:
+      from openpilot.starpilot.flm.offroad_daemon import REVIEW_FIELDS
+      for checkpoint in reversed(self.cache.checkpoints()):
+        previous = checkpoint['result']
+        review = previous.get('pending_review', previous)
+        if type(review) is dict and 'assessment_sha256' in review and review.get('recommendations'):
+          result['pending_review'] = {key: review[key] for key in (*REVIEW_FIELDS, 'status', 'reason') if key in review}
+          break
     self.cache.checkpoint({'input_fingerprint': fingerprint, 'result': result})
     return result
 
@@ -789,28 +931,44 @@ class OffroadWorker:
       raise ValueError('Logger identity changed during route selection')
     self.pending_latest = latest
     checkpoints = {row['input_fingerprint']: row['result'] for row in self.cache.checkpoints()}
+    queue = pending_routes(self.root, latest, on_skip=self._skip_route)
     fingerprints = []
-    for route in pending_routes(self.root, latest, on_skip=self._skip_route):
+    for route in queue:
       fingerprint = self._snapshot(route)
       fingerprints.append(fingerprint)
-      if (fingerprint not in checkpoints or self.evidence_bank is not None and route == latest
-          and not checkpoints[fingerprint].get('route_skipped') and not checkpoints[fingerprint].get('partial_drive')
-          and checkpoints[fingerprint].get('evidence_revision') != self.evidence_bank.revision()):
+      if fingerprint not in checkpoints:
+        position = len(fingerprints)
         break
     else:
-      result = reported_checkpoint(self.cache, [checkpoints[key] for key in fingerprints])
-      source_is_latest = result['completed_route'] == latest['routeId'] if 'completed_route' in result else result.get('source_is_latest', True)
-      return dict(result, source_is_latest=source_is_latest, skipped_routes=[*result.get('skipped_routes', ()), *self.skipped_routes][:16])
+      # Finish discovering the backlog before refreshing the newest review with the pooled evidence.
+      fingerprint = fingerprints[0]
+      completed = checkpoints[fingerprint]
+      if (self.evidence_bank is not None and not completed.get('route_skipped') and not completed.get('partial_drive')
+          and completed.get('analysis_counts', {}).get('active_lateral_request_rows') != 0
+          and completed.get('evidence_revision') != self.evidence_bank.revision()):
+        route, position = latest, 0
+      else:
+        self._refresh_recording = None
+        result = reported_checkpoint(self.cache, [checkpoints[key] for key in fingerprints])
+        source_is_latest = result['completed_route'] == latest['routeId'] if 'completed_route' in result else result.get('source_is_latest', True)
+        return dict(result, source_is_latest=source_is_latest, skipped_routes=[*result.get('skipped_routes', ()), *self.skipped_routes][:16])
+    if self._refresh_recording is not None and self._refresh_recording[0] != fingerprints[0]:
+      self._refresh_recording = None
+    retained_input = None
     self.pending_input = (route, fingerprint)
     revisions = source_revisions(self.root, route)
     state = {}
 
     def prior(cp):
-      scope = self.scope_for(cp, self.params)
+      try:
+        scope = self.scope_for(cp, self.params)
+      except VehicleIdentityUnavailable as error:
+        scope = None
+        state['review_identity'] = error.review_key
       raw, okay = read_saved(self.params, KEY, MAX_BYTES)
       if not okay:
         raise ValueError('Unreadable automatic tuning history')
-      row = decode(raw).get(NAMESPACE, {}).get(scope.key())
+      row = None if scope is None else decode(raw).get(NAMESPACE, {}).get(scope.key())
       state.update(scope=scope, raw=raw, row=row)
       from openpilot.starpilot.flm.manual_coordinates import selected_manual
       manual = selected_manual(cp, self.params)
@@ -825,7 +983,27 @@ class OffroadWorker:
     if self.on_analysis is not None:
       self.on_analysis()
     options: dict[str, Any] = {} if self.evidence_bank is None else {'evidence_bank': self.evidence_bank, 'history_identity': self._history_identity}
-    if route != latest:
+    def progress(value):
+      if self.on_progress is not None:
+        self.on_progress({**value, 'recording_position': position, 'recording_total': len(queue)})
+
+    def retain_input(collected):
+      nonlocal retained_input
+      groups = (collected.windows, collected.stable_windows, collected.baseline_tracking, collected.raw_windows)
+      if sum(len(window.points) for group in groups for rows in group.values() for window in rows) <= MAX_REFRESH_POINTS:
+        retained_input = collected
+
+    if self.assessor is RECORDED_ASSESSOR:
+      if position == 1 and len(queue) > 1:
+        options['on_inputs'] = retain_input
+      elif position == 0 and self._refresh_recording is not None:
+        options['refresh_inputs'] = self._refresh_recording[1]
+        self._refresh_recording = None
+      # The scheduler owns the backlog. The reader must not substitute an older route inside this attempt.
+      options['selected_route'] = route
+      if self.on_progress is not None:
+        options['on_progress'] = progress
+    elif route != latest:
       options['selected_route'] = route
     try:
       assessment = self.assessor(self.params, self.root, prior, permitted=self.permitted, **options)
@@ -835,7 +1013,7 @@ class OffroadWorker:
       from openpilot.starpilot.flm.offroad_partial import analyze_partial
 
       try:
-        assessment = analyze_partial(self.root, route['routeId'], prior, permitted=self.permitted)
+        assessment = analyze_partial(self.root, route['routeId'], prior, permitted=self.permitted, on_progress=options.get('on_progress'))
       except RouteInputError:
         raise error from None
       self._skip_route(route['routeId'], error)
@@ -849,9 +1027,16 @@ class OffroadWorker:
       prior(assessment.cp)
     scope, row, expected = state['scope'], state['row'], state['raw']
 
+    def settings_current():
+      try:
+        current_scope = self.scope_for(assessment.cp, self.params)
+        return scope is not None and current_scope == scope
+      except VehicleIdentityUnavailable as error:
+        return scope is None and error.review_key == state.get('review_identity')
+
     def authorized():
       if not (
-        self.permitted() and self.scope_for(assessment.cp, self.params) == scope
+        self.permitted() and settings_current()
         and logger_marker(self.params) == self.pending_logger and source_revisions(self.root, route) == revisions
         and latest_route(self.params, self.root, permitted=self.permitted, inventory_only=True) == latest
       ):
@@ -885,10 +1070,30 @@ class OffroadWorker:
                       partial_segments=[len(assessment.receipt.decoded_segments), len(assessment.receipt.segments)],
                       omitted_segments=[list(row) for row in assessment.receipt.omitted_segments])
     report = assessment.report()
-    report.update(policy=POLICY, current_scope=scope.document(), road_improvement_confirmed=False)
+    report.update(policy=POLICY, road_improvement_confirmed=False, vehicle=recorded['vehicle'])
+    if scope is not None:
+      report['current_scope'] = scope.document()
     locked = state.get('locked', {})
     current = dict(ZERO) | state.get('starting', {}) if row is None else dict(row['values'])
+    recorded['review_values'] = current
+    review_settings = self._review_settings(assessment.cp)
+    if review_settings is not None:
+      report['review_settings_sha256'] = review_settings
     recorded['recommendations'] = recorded_recommendations(assessment, current, report)
+
+    if scope is None:
+      recommendations = [r for r in recorded['recommendations'] if r['parameter'] not in locked]
+      report['vehicle_identity'] = 'unavailable'
+      result = {**recorded, 'status': 'collecting', 'reason': 'vehicle_identity_unavailable', 'vehicle_identity': 'unavailable',
+                'configuration_changed': False, 'actual_application_proven': False, 'road_improvement_confirmed': False,
+                'saved_adjustments': 0, 'manual_locked_parameters': list(locked), 'recommendations': recommendations,
+                'recommendation_count': len(recommendations),
+                'assessment_sha256': self.cache.put({'kind': 'identity_review', 'assessment': report})}
+      if not authorized() or read_saved(self.params, KEY, MAX_BYTES) != (expected, True):
+        raise RouteInputCancelled('Recording or settings changed before identity-limited review')
+      self.cache.checkpoint({'input_fingerprint': self._snapshot(route), 'result': result})
+      self.pending_failure_data = None
+      return result  # No fit, persistent evidence, trial resolution, profile load or Params write.
 
     choices = []
     for group in assessment.groups:
@@ -943,37 +1148,9 @@ class OffroadWorker:
       from openpilot.starpilot.flm.offroad_stable_bridge import StableRouteSelector
 
       selector = StableRouteSelector(assessment, self.root, current, scope, permitted=self.permitted)
-      report['observed_profile_reports'] = []
-      for context, source in raw_observed:
-        # A diagnostic identity uses a different context key from the native
-        # windows, even when their source times overlap. Keep its reread and
-        # caches separate; diagnostics cannot invalidate native input roles.
-        observed_selector = StableRouteSelector(assessment, self.root, current, scope, permitted=self.permitted)
-        observed_selector.spans, observed_selector.contexts = {}, {}
-        observed_selector.include_observations(context, source['windows'])
-        proof = observed_selector.observe(tuple(w['identity'] for w in source['windows']))
-        proof['coordinate_candidates'] = [
-          candidate for candidate in proof['coordinate_candidates']
-          if all(source['coordinate_baselines'].get(name) == current[name] for name, target in candidate['values'].items() if target != current[name])
-        ]
-        report['observed_profile_reports'].append(dict(
-          proof, source_coordinate_baselines=source['coordinate_baselines'],
-          original_metadata_missing_rows=source['missing_metadata_rows'], diagnostic_tracking_only=True,
-        ))
-      for group in assessment.groups:
-        metadata = group['original_metadata']
-        baseline = _recorded_values(metadata)
-        if baseline is None or recorded_source_contract(assessment.cp, metadata, scope, self.params) is None:
-          continue
-        observed = group.get('observed_original_windows', ())
-        source_selector = selector
-        if baseline != current:
-          source_selector = StableRouteSelector(assessment, self.root, baseline, scope, permitted=self.permitted)
-          source_selector.rows = selector.rows
-        if observed:
-          proof = source_selector.observe(tuple(w['identity'] for w in observed))
-          selector.rows = source_selector.rows
-          report['observed_profile_reports'].append(dict(proof, source_baseline=baseline))
+      report['observed_profile_reports'] = observed_profile_reports(
+        assessment, self.root, current, scope, self.params, selector=selector, raw_observed=raw_observed, permitted=self.permitted,
+      )
       report['stable_profile_reports'] = []
       for group in assessment.stable_groups:
         metadata = group['original_metadata']
@@ -1048,6 +1225,7 @@ class OffroadWorker:
         result['saved_adjustments'] = 0
       if not authorized() or read_saved(self.params, KEY, MAX_BYTES) != (expected, True):
         raise RouteInputCancelled('Partial source or settings changed before checkpoint')
+      result = recent_findings(self.cache, [result, *[r['result'].get('pending_review', r['result']) for r in self.cache.checkpoints()]], result)
       self.cache.checkpoint({'input_fingerprint': self._snapshot(route), 'result': result})
       self.pending_failure_data = None
       return result  # No native fit, trial resolution, evidence-bank insertion or Params write.
@@ -1174,7 +1352,7 @@ class OffroadWorker:
         reason = outcome['reason']
     else:
       # Freeze input-only ranking; training may select a candidate, validation may not.
-      choices.sort(key=lambda v: (-input_coverage(v[1]), -v[1]['whole_windows'], v[1]['cohort'], v[0]['original_context_sha256']))
+      choices.sort(key=_candidate_order)
       recommendations_ready()
       training_seen = set()
       training_spans = set()
@@ -1312,7 +1490,7 @@ class OffroadWorker:
                 inventory = route_inventory(self.root)
                 return not inventory['scanIncomplete'] and all(sum(r == source for r in inventory['routes']) == 1 for source in required)
 
-              saved = RouteStorage(self.params).save(new, expected=expected, authorized=original_sources_current)
+              saved = _save_route_trial(self.params, assessment.cp, new, expected=expected, authorized=original_sources_current)
               if not saved:
                 raise ValueError('Next-drive tune compare-and-swap refused')
               status = 'ready_for_next_drive'
@@ -1323,7 +1501,8 @@ class OffroadWorker:
                      for name, _ in qualification_summary(checked)['refusals']):
                 report['refused_parameters'] = [name for name in NAMES if proposal['values'][name] != current[name]]
             break
-      if not saved and offered is not None and offered['parameter'].startswith('stable:'):
+      parameter = offered['parameter'] if offered is not None else None
+      if not saved and offered is not None and isinstance(parameter, str) and parameter.startswith('stable:'):
         profile_suggestions = [
           {'parameter': name, 'delta': value - current[name], 'whole_windows': selected_profile_windows, 'qualification': 'controller_native_checks_not_passed'}
           for name, value in offered['values'].items()
@@ -1389,12 +1568,18 @@ class OffroadWorker:
       result['configuration_state'] = configured['state']
       result['recommendations'] = [r for r in result['recommendations'] if r['target'] is None or r['target'] != configured['values'][r['parameter']]]
     result['recommendation_count'] = len(result['recommendations'])
+    if not result['recommendation_count'] and result['reason'] == 'recorded_tracking_suggestion_not_yet_qualified_for_automatic_application':
+      result['reason'] = 'no_consistent_adjustment_in_completed_drive'
     # A new started/changed source cannot be marked processed under its new ID.
     if not authorized():
       raise ValueError('Offroad source changed before checkpoint')
     if self.evidence_bank is not None:
       result['evidence_revision'] = self.evidence_bank.revision()
-    self.cache.checkpoint({'input_fingerprint': self._snapshot(route), 'result': result})
+    result = recent_findings(self.cache, [result, *[r['result'].get('pending_review', r['result']) for r in self.cache.checkpoints()]], result)
+    completed_fingerprint = self._snapshot(route)
+    self.cache.checkpoint({'input_fingerprint': completed_fingerprint, 'result': result})
+    if retained_input is not None and completed_fingerprint == fingerprint:
+      self._refresh_recording = (fingerprint, retained_input)
     self.pending_failure_data = None
-    return recent_findings(self.cache, [result, *[row['result'] for row in self.cache.checkpoints()]], result)
+    return result
 

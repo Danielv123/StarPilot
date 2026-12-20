@@ -1,10 +1,10 @@
-import numpy as np
 import math
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
+from openpilot.common.scalar_clip import clip_float64
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.longitudinal.extension import LongitudinalContext, create_extension
 from openpilot.starpilot.longitudinal.takeoffs import TakeoffStart, eligible as takeoff_eligible
@@ -40,11 +40,16 @@ def long_control_state_trans(active, long_control_state, should_stop, brake_pres
   return long_control_state
 
 class LongControl:
-  def __init__(self, CP, startup_preferences=None):
+  def __init__(self, CP, startup_preferences=None, *, developer_tuning=None):
     self.CP = CP
+    tuning = developer_tuning or {}
+    self.max_accel_override = tuning.get("max_accel")
+    self.start_accel_override = tuning.get("start_accel")
+    self.start_speed = tuning.get("start_speed", .3)
+    self.stop_accel = tuning.get("stop_accel", CP.stopAccel)
     self.long_control_state = LongCtrlState.off
     self.extension = create_extension(CP, startup_preferences)
-    self.stopping_decel_rate = self.extension.stopping_decel_rate if self.extension is not None else 1.0
+    self.stopping_decel_rate = tuning.get("stopping_rate", self.extension.stopping_decel_rate if self.extension is not None else 1.0)
     self.pid = PIDController(self.extension.kp if self.extension is not None else 0.0,
                              (self.extension.ki if self.extension is not None and self.extension.ki is not None
                               else (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV)),
@@ -58,7 +63,7 @@ class LongControl:
     if self.extension is not None:
       self.extension.reset(reset_start=reset_start)
 
-  def update(self, active, CS, a_target, should_stop, accel_limits, *, context=None):
+  def update(self, active, CS, a_target, should_stop, accel_limits, *, context=None, freeze_integrator=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     context = context if context is not None else LongitudinalContext()
     if context.faster_takeoffs and takeoff_eligible(self.CP):
@@ -67,6 +72,11 @@ class LongControl:
       if cap is not None and type(cap) in (int, float) and math.isfinite(cap) and 0 <= cap <= TAKEOFF_ACCEL_MAX:
         upper = min(upper, cap)
       accel_limits = (accel_limits[0], upper)
+    if self.max_accel_override is not None:
+      accel_limits = (accel_limits[0], min(accel_limits[1], self.max_accel_override))
+    if (self.start_accel_override is not None and active and not should_stop and not CS.brakePressed and
+        not CS.gasPressed and 0 <= CS.vEgo < self.start_speed):
+      accel_limits = (accel_limits[0], min(accel_limits[1], self.start_accel_override))
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
 
@@ -98,7 +108,7 @@ class LongControl:
 
     elif self.long_control_state == LongCtrlState.stopping:
       output_accel = self.last_output_accel
-      if output_accel > self.CP.stopAccel:
+      if output_accel > self.stop_accel:
         output_accel = min(output_accel, 0.0)
         # TODO: can we just go straight to stopAccel?
         output_accel -= self.stopping_decel_rate * DT_CTRL  # m/s^2/s while trying to stop
@@ -116,18 +126,19 @@ class LongControl:
       if self.extension is not None:
         a_target = self.extension.target(a_target, CS, should_stop, self.last_output_accel, context)
       error = a_target - CS.aEgo
-      feedforward, freeze_integrator = a_target, False
+      feedforward, extension_freeze = a_target, False
       if self.extension is not None:
-        feedforward, freeze_integrator = self.extension.prepare_pid(
+        feedforward, extension_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)
+      # freeze_integrator: the caller's hold, e.g. a Tesla request carried on under the accelerator (controlsd)
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=feedforward,
-                                     freeze_integrator=freeze_integrator)
+                                     freeze_integrator=freeze_integrator or extension_freeze)
       if self.extension is not None:
         output_accel = self.extension.shape_output(output_accel, a_target, error, CS, self.last_output_accel,
                                                   previous_state, should_stop, context)
 
     if self.takeoff_starting:
       output_accel = min(output_accel, planner_target)
-    self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
+    self.last_output_accel = clip_float64(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel
 

@@ -35,6 +35,7 @@ SOUND_PRESETS = ("0", "10", "25", "50", "75", "100", "Auto")
 SYSTEM_PRESETS = {
   "ScreenBrightness": tuple((str(value), f"{value}%") for value in (10, 25, 50, 75, 100)) + (("Auto", "Auto"),),
   "ScreenTimeout": tuple((str(value), f"{value} s") for value in (5, 10, 15, 30, 60)),
+  "OnroadScreenOffMinutes": tuple((str(value), f"{value} min") for value in (0, 1, 3, 5, 10, 15, 30)),
   "power:hours": tuple((f"{value} h", f"{value} h") for value in (1, 3, 6, 12, 24, 30)),
   "power:volts": tuple((f"{value} V", f"{value} V") for value in ("11.8", "12.0", "12.2", "12.5")),
 }
@@ -49,6 +50,8 @@ def is_long_confirm_action(key: str) -> bool:
 class FeaturePage(StrEnum):
   HUB = "hub"
   VEHICLE = "vehicle"
+  VEHICLE_PEDAL = "vehicle/pedal"
+  VEHICLE_RADAR = "vehicle/radar"
   SLC = "slc"
   LANE = "lane"
   LANE_CHANGE = "lane_change"
@@ -61,6 +64,7 @@ class FeaturePage(StrEnum):
   CURVE = "curve"
   TORQUE = "torque"
   DEVELOPER_LATERAL = "torque/developer"
+  DEVELOPER_LONGITUDINAL = "profiles/developer"
   TUNING = "tuning"
   BLUEPILOT = "torque/bluepilot"
   AOL = "aol"
@@ -76,7 +80,7 @@ SLC_CONFIRM_ACTIONS = frozenset(("slc_reset",))
 SLC_OFFSET_KEYS = tuple(f"slc:offset:{index}" for index in range(1, 8))
 LANE_CHANGE_CONFIRM_ACTIONS = frozenset(("lane_change:reset",))
 CURVE_CONFIRM_ACTIONS = frozenset(("curve_reset",))
-CONDITIONAL_CONFIRM_ACTIONS = frozenset(("conditional:reset", "conditional:manual_reset"))
+CONDITIONAL_CONFIRM_ACTIONS = frozenset(("conditional:reset",))
 FEATURE_CONFIRM_ACTIONS = (TORQUE_CONFIRM_ACTIONS | SLC_CONFIRM_ACTIONS | LANE_CHANGE_CONFIRM_ACTIONS |
                            CURVE_CONFIRM_ACTIONS | CONDITIONAL_CONFIRM_ACTIONS | {"reset_profiles", "pip:reset", "sentry:reset"})
 
@@ -87,6 +91,11 @@ HEADING_PREFIX = "heading:"
 def is_heading(key: str) -> bool:
   """A section title inside a page: shown like a row but never a control, and never a change request."""
   return key.startswith(HEADING_PREFIX)
+
+
+class SettingLevel(StrEnum):
+  SIMPLE = "simple"
+  ADVANCED = "advanced"
 
 
 @dataclass(frozen=True)
@@ -114,9 +123,16 @@ class FeatureRow:
   actions: tuple[tuple[str, bool], ...] = ()
   presets: tuple[tuple[str, str], ...] = ()
   default_reset_available: bool = False
+  status: bool = False  # a read-only status: Galaxy shows it normally instead of grayed
+  links: tuple[tuple[str, str], ...] = ()  # (label, https URL) buttons shown in Galaxy
   collapsed: bool = False  # a heading whose rows are hidden until it is opened
   learned_value: str = field(default='', compare=False, repr=False)
   accepted_finding_value: float | None = None
+  coordinate_locked: bool | None = None
+  learning_eligible: bool | None = None
+  level: SettingLevel | None = None  # None inherits the containing category.
+  disabled_reason: str = ""
+  action_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +151,26 @@ class FeatureSettingsState:
   subtitle_tone: str = ""
   # Pinned (title, current value) chips; a tap emits FeatureUiAction("toolbar", direction=index).
   toolbar: tuple[tuple[str, str], ...] = ()
+  level: SettingLevel = SettingLevel.SIMPLE
+
+  def row_level(self, row: FeatureRow) -> SettingLevel:
+    return row.level if row.level is not None else self.level
+
+
+def setting_levels(state: FeatureSettingsState, resolve_page: Callable[[str], FeatureSettingsState | None],
+                   visited: frozenset[str] = frozenset()) -> frozenset[SettingLevel]:
+  if state.page in visited:
+    return frozenset()
+  levels = set()
+  for row in state.rows:
+    if is_heading(row.key):
+      continue
+    child = resolve_page(row.page) if row.page else None
+    if child is not None:
+      levels.update(setting_levels(child, resolve_page, visited | {state.page}))
+    else:
+      levels.add(state.row_level(row))
+  return frozenset(levels)
 
 
 def feature_body_top(state: FeatureSettingsState) -> int:
@@ -317,6 +353,7 @@ def feature_parent_page(page: str) -> str | None:
 def feature_parent_title(page: str) -> str:
   parent = feature_parent_page(page)
   return {None: "StarPilot", FeaturePage.HUB: "Driving Controls", FeaturePage.PROFILES: "Long Planner",
+          FeaturePage.VEHICLE: "Vehicle Settings",
           FeaturePage.CONDITIONAL: "Conditional Driving Modes", FeaturePage.TORQUE: "Steering & Torque"}.get(parent, (parent or "").replace("_", " ").title())
 
 
@@ -403,7 +440,10 @@ class FeatureInput:
     return left <= x <= 2125 and feature_row_top(state) <= y < feature_row_top(state) + feature_page_rows(state) * FEATURE_ROW_HEIGHT
 
   @staticmethod
-  def target(x: float, y: float, state: FeatureSettingsState) -> FeatureUiAction | None:
+  def target(x: float, y: float, state: FeatureSettingsState, *, feedback=False) -> FeatureUiAction | None:
+    def blocked(item, index=-1):
+      return FeatureUiAction("disabled", item, index) if feedback else None
+
     left = 520 if state.sidebar_expanded else 20
     row_top = feature_row_top(state)
     if not left <= x <= 2140:
@@ -423,6 +463,9 @@ class FeatureInput:
         return FeatureUiAction("back")
     if not state.editor and y >= feature_footer_top(state):
       direction = feature_footer_target(x, y, state)
+      if (feedback and state.rows and direction is not None and
+          feature_scroll(state.scroll, direction, len(state.rows), feature_page_rows(state)) == state.scroll):
+        return FeatureUiAction("disabled", direction=direction)
       return FeatureUiAction("scroll", direction=direction) if direction is not None else None
     if not row_top <= y < row_top + feature_page_rows(state) * FEATURE_ROW_HEIGHT:
       return None
@@ -431,7 +474,7 @@ class FeatureInput:
       for button, (value, (bx, by, width, height), enabled) in enumerate(controls):
         if bx <= x <= bx + width and by <= y <= by + height:
           if not enabled:
-            return None
+            return blocked(row, button)
           return FeatureUiAction("change", row, -1 if value == "-" else 1) if value in ("-", "+") else FeatureUiAction("action", row, button)
       return FeatureUiAction("details", row) if controls[0][1][1] <= y <= controls[0][1][1] + controls[0][1][3] else None
     visible = int((y - row_top) // FEATURE_ROW_HEIGHT)
@@ -441,20 +484,22 @@ class FeatureInput:
       if row.actions:
         for action, (bx, by, width, height) in enumerate(feature_action_rects(row, row_top + visible * FEATURE_ROW_HEIGHT)):
           if bx <= x <= bx + width and by <= y <= by + height:
-            return FeatureUiAction("action", row, action) if row.available and row.actions[action][1] else None
+            return FeatureUiAction("action", row, action) if row.available and row.actions[action][1] else blocked(row, action)
         return FeatureUiAction("details", row) if x < feature_action_left(row) else None
       if row.page and row.choices == ("Off", "On"):
         if boolean_value(row) is None or x < FEATURE_CONTROL_LEFT - 24:
           return FeatureUiAction("open", row)
         local_y = y - row_top - visible * FEATURE_ROW_HEIGHT
+        if not row.available and FEATURE_CONTROL_LEFT <= x <= FEATURE_CONTROL_RIGHT:
+          return blocked(row)
         if row.available and FEATURE_CONTROL_LEFT <= x <= FEATURE_CONTROL_RIGHT and 18 <= local_y <= FEATURE_ROW_HEIGHT - 18:
           return FeatureUiAction("change", row, -1 if x < 1930 else 1)
         return None
-      if row.page and row.available:
-        return FeatureUiAction("open", row)
+      if row.page:
+        return FeatureUiAction("open", row) if row.available else blocked(row)
       if FEATURE_CONTROL_LEFT <= x <= FEATURE_CONTROL_RIGHT:
         if not row.available:
-          return None
+          return blocked(row) if row.key and not row.status else None
         local_y = y - row_top - visible * FEATURE_ROW_HEIGHT
         if row.key in FEATURE_CONFIRM_ACTIONS or row.key.startswith("pip:format:") or is_long_confirm_action(row.key):
           return FeatureUiAction("reset", row) if FEATURE_ACTION_MARGIN <= local_y <= FEATURE_ROW_HEIGHT - FEATURE_ACTION_MARGIN else None
@@ -471,7 +516,7 @@ class FeatureInput:
 
   def press(self, x: float, y: float, state: FeatureSettingsState) -> None:
     self.cancel()
-    target = self.target(x, y, state)
+    target = self.target(x, y, state, feedback=True)
     self.held = ((x, y, target, state.scroll, state.page, state.sidebar_expanded)
                  if target is not None or self._in_body(x, y, state, include_sidebar=True) else None)
 
@@ -494,7 +539,7 @@ class FeatureInput:
       if body and (not self._in_body(px, y, state, include_sidebar=True) or (moved and dy > dx)):
         self.cancel()
         return
-      if action is not None and (moved or self.target(x, y, state) != action):
+      if action is not None and (moved or self.target(x, y, state, feedback=True) != action):
         self.held = (px, py, None, scroll, page, sidebar) if body else None
       signed_dx = x - px
       can_drag = body and (self._in_body(px, py, state) or self._in_body(x, y, state))
@@ -535,6 +580,22 @@ class FeatureInput:
           feature_scroll(state.scroll, direction, len(state.rows), feature_page_rows(state)) != state.scroll):
         action = FeatureUiAction("scroll", direction=direction)
     self.cancel()
+    if action is not None and action.kind == "disabled":
+      from openpilot.starpilot.ui.disabled_feedback import show
+      row = action.row
+      if row is None:
+        show("Already on the first page." if action.direction < 0 else "Already on the last page.")
+        return
+      reason = row.disabled_reason or row.reason
+      if 0 <= action.direction < len(row.action_reasons) and row.action_reasons[action.direction]:
+        reason = row.action_reasons[action.direction]
+      elif row.available and state.editor:
+        reason = "Already at the limit." if value_buttons(state, row)[action.direction][0] in ("-", "+") else "Already selected."
+      elif row.available and row.actions and row.actions[action.direction][0] == row.value:
+        reason = "Already selected."
+      show(reason, status_row=state.title == "Bluetooth" and state.scroll == 0 and row.label == "Bluetooth" and
+           len(state.rows) > 1 and state.rows[1].label == "Bluetooth status" and state.sidebar_expanded)
+      return
     if action is not None:
       self._released = held
       self.emit(action)

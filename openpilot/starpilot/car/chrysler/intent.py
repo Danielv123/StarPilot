@@ -11,7 +11,8 @@ class ChryslerCardIntent(AolCardIntent):
   requires_fault_observation = True
 
   def __init__(self, cp, settings):
-    super().__init__(settings, explicit_latch=True, lkas_button_supported=lkas_button_supported(cp))
+    super().__init__(settings, explicit_latch=True, preserve_unassigned_cancel=True,
+                     lkas_button_supported=lkas_button_supported(cp))
     self._requires_set = cp.carFingerprint == CAR.CHRYSLER_PACIFICA_2019_HYBRID
     self._set_seen = False
     self._main_cycle_required = False
@@ -40,6 +41,8 @@ class ChryslerCardIntent(AolCardIntent):
     else:
       super()._perform(action)
 
+  controller_aol_action = _perform
+
   def _arm_from_full_engagement(self, CS, *, source_ns):
     self._set_seen = True
     self._main_cycle_required = False
@@ -65,7 +68,7 @@ class ChryslerCardIntent(AolCardIntent):
       self.startup_calibration_pending = False
     if healthy:
       self._healthy_seen = True
-    if any(event.type == ButtonType.cancel and event.pressed for event in CS.buttonEvents):
+    if any(self.settings.cancel_actions) and any(event.type == ButtonType.cancel and event.pressed for event in CS.buttonEvents):
       self._main_cycle_required = True
     events = []
     for event in CS.buttonEvents:
@@ -87,9 +90,7 @@ class ChryslerCardIntent(AolCardIntent):
     else:
       self._physical_neutral = dict.fromkeys(self._physical_neutral, False)
     self._engagement_manual_withdrawal = any(self._physical_held.values())
-    filtered = structs.CarState(**CS.to_dict())
-    filtered.buttonEvents = events
-    super().update(filtered.as_reader(), **kwargs)
+    super().update(self._with_button_events(CS, events), **kwargs)
     main_follow = self.settings.lkas_action != AOL_TOGGLE and self.settings.main_action != AOL_TOGGLE
     if main_follow and not self._requires_set and self.settings.enabled and self._driver_eligible and not self._main_cycle_required and not self._fault_inhibit:
       self.allowed_latch = True

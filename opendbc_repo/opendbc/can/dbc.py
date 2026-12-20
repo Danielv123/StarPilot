@@ -2,7 +2,7 @@ import re
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 
 from opendbc import DBC_PATH, get_generated_dbcs
 
@@ -26,6 +26,7 @@ from opendbc.car.psa.psacan import psa_checksum
 from opendbc.car.rivian.riviancan import rivian_checksum
 from opendbc.car.ford.fordcan import FORD_CHECKSUM_FIELDS, ford_checksum
 from opendbc.car.mg.mgcan import mg_checksum
+from opendbc.car.leapmotor.leapmotorcan import leapmotor_checksum
 
 
 class SignalType:
@@ -64,6 +65,14 @@ class Signal:
   type: int = SignalType.DEFAULT
   calc_checksum: 'Callable[[int, Signal, bytearray], int] | None' = None
   checksum_fields: tuple['Signal', ...] = ()
+
+  counter_max_override: int | None = None
+
+  @property
+  def max_counter(self) -> int:
+    if self.counter_max_override is not None:
+      return self.counter_max_override
+    return (1 << self.size) - 1
 
   def get_raw_value(self, dat: bytes | bytearray) -> int:
     if _native_raw_value is not None:
@@ -104,6 +113,16 @@ class Msg:
   address: int
   size: int
   sigs: dict[str, Signal]
+
+  # Signal roles are fixed when DBC parsing finishes. Resolve them only for
+  # messages we actually transmit, keeping counters local to each packer.
+  @cached_property
+  def counter(self) -> Signal | None:
+    return next((s for s in self.sigs.values() if s.type == SignalType.COUNTER or s.name == "COUNTER"), None)
+
+  @cached_property
+  def checksum(self) -> Signal | None:
+    return next((s for s in self.sigs.values() if s.type > SignalType.COUNTER), None)
 
 
 @dataclass
@@ -231,6 +250,12 @@ def ford_setup_signal(sig: Signal, dbc_name: str, line_num: int) -> None:
     sig.type = SignalType.COUNTER
 
 
+def rivian_setup_signal(sig: Signal, dbc_name: str, line_num: int) -> None:
+  if sig.name.endswith("Counter"):
+    sig.type = SignalType.COUNTER
+    sig.counter_max_override = 14  # 0 to 14, despite the 4-bit field
+
+
 @dataclass
 class ChecksumState:
   checksum_type: int
@@ -253,6 +278,9 @@ def ray_pedal_setup_signal(sig, dbc_name, line_num):
     sig.type = SignalType.COUNTER
 
 
+CAMERA_RADAR_DBCS = ("hyundai_radar_210_21f_generated", "hyundai_radar_3a5_3c4_generated")
+
+
 def get_checksum_state(dbc_name: str) -> ChecksumState | None:
   if dbc_name == "hyundai_kia_ray_pedal":
     return ChecksumState(SignalType.RAY_PEDAL_CHECKSUM, None, ray_pedal_setup_signal)
@@ -263,6 +291,8 @@ def get_checksum_state(dbc_name: str) -> ChecksumState | None:
   elif dbc_name.startswith("hyundai_canfd_generated"):
     return ChecksumState(SignalType.HKG_CAN_FD_CHECKSUM, hkg_can_fd_checksum,
                          checksum_pattern=r"^CHECKSUM$|^ADAS_CMD_Crc50Val$")
+  elif dbc_name in CAMERA_RADAR_DBCS:
+    return ChecksumState(SignalType.HKG_CAN_FD_CHECKSUM, hkg_can_fd_checksum)
   elif dbc_name.startswith("vw_meb_2024"):
     return ChecksumState(SignalType.VOLKSWAGEN_MQB_MEB_CHECKSUM, volkswagen_meb_alt_crc_checksum)
   elif dbc_name.startswith(("vw_mqb", "vw_mqbevo", "vw_meb")):
@@ -281,6 +311,8 @@ def get_checksum_state(dbc_name: str) -> ChecksumState | None:
     return ChecksumState(SignalType.BODY_CHECKSUM, body_checksum)
   elif dbc_name.startswith("tesla_model3_party"):
     return ChecksumState(SignalType.TESLA_CHECKSUM, tesla_checksum, tesla_setup_signal)
+  elif dbc_name.startswith("leapmotor_"):
+    return ChecksumState(SignalType.VOLKSWAGEN_MQB_MEB_CHECKSUM, leapmotor_checksum)
   elif dbc_name.startswith("psa_"):
     return ChecksumState(SignalType.PSA_CHECKSUM, psa_checksum)
   elif dbc_name.startswith("byd_"):
@@ -292,7 +324,7 @@ def get_checksum_state(dbc_name: str) -> ChecksumState | None:
   elif dbc_name == "mg":
     return ChecksumState(SignalType.MG_CHECKSUM, mg_checksum, checksum_pattern=r"Chksm|^ChLKARespToqPVHSC2$")
   elif dbc_name == "rivian_primary_actuator":
-    return ChecksumState(SignalType.RIVIAN_CHECKSUM, rivian_checksum, checksum_pattern=r"_Checksum$")
+    return ChecksumState(SignalType.RIVIAN_CHECKSUM, rivian_checksum, rivian_setup_signal, checksum_pattern=r"_Checksum$")
   return None
 
 
@@ -307,5 +339,6 @@ def set_signal_type(sig: Signal, chk: ChecksumState | None, dbc_name: str, line_
         (chk.checksum_fields is None or address in chk.checksum_fields)):
       sig.type = chk.checksum_type
       sig.calc_checksum = chk.calc_checksum
-    elif sig.name == "COUNTER":
+    # These radar track messages can repeat a counter and then advance by two.
+    elif sig.name == "COUNTER" and dbc_name not in CAMERA_RADAR_DBCS:
       sig.type = SignalType.COUNTER

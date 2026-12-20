@@ -35,8 +35,9 @@ class TestVisionProducer(unittest.TestCase):
     self.sm.logMonoTime = {'drivingModelData': 0}
     self.sm.__getitem__ = Mock(return_value=self.model)
     for patcher in (patch.object(messaging, 'SubMaster', return_value=self.sm),
+                    patch.object(producer, 'vision_drive_ready', return_value=True),
                     patch.object(producer, '_requested_tasks', return_value=(True, True)),
-                    patch.object(producer, '_configure_process'), patch.object(producer, '_place_inference')):
+                    patch.object(producer, '_configure_process'), patch.object(producer, '_place_inference', return_value=False)):
       patcher.start()
       self.addCleanup(patcher.stop)
 
@@ -46,8 +47,8 @@ class TestVisionProducer(unittest.TestCase):
          patch('openpilot.common.hardware.PC', False), \
          patch.object(producer.os, 'listdir', return_value=['100', '101']), \
          patch.object(producer.os, 'sched_setaffinity') as threads:
-      place_inference(object())
-      place_inference(object())
+      self.assertTrue(place_inference(object()))
+      self.assertFalse(place_inference(object()))
     self.assertEqual([call.args[0] for call in affinity.call_args_list], [[0, 1], [0, 1, 2]])
     self.assertEqual([call.args for call in threads.call_args_list],
                      [(100, [0, 1]), (101, [0, 1]), (100, [0, 1, 2]), (101, [0, 1, 2])])
@@ -69,7 +70,7 @@ class TestVisionProducer(unittest.TestCase):
 
     return next_pair
 
-  def run_frame(self, streams, *, completion_age_ns=10_000_000, model_states=None, metric=False, number=55, speed_enabled=True, stops=()):
+  def run_frame(self, streams, *, completion_age_ns=10_000_000, model_states=None, metric=False, number=55, speed_enabled=True, stops=(), on_sleep=None):
     core = Mock(last_published_support_at=1., last_detection_at=0., stop_detections=stops)
     core.observe.return_value = (number, 0.9, 2, 1) if speed_enabled else None
     client = Mock()
@@ -92,7 +93,7 @@ class TestVisionProducer(unittest.TestCase):
          patch.object(producer, '_camera_buffer', return_value=(object(), 5_000_000_000, 12)), \
          patch.object(producer, '_convert_camera_buffer', return_value=(np.zeros((2, 2, 3)), 5_000_000_000, 12)) as convert, \
          patch.object(producer, 'clock_pair_ns', side_effect=self.clock_pairs(clocks, model_states)), \
-         patch.object(producer.time, 'sleep'), \
+         patch.object(producer.time, 'sleep', side_effect=on_sleep), \
          self.assertRaises(EndProducer):
       producer.main()
     if model_states is not None and len(model_states) == 1:
@@ -161,6 +162,19 @@ class TestVisionProducer(unittest.TestCase):
         self.assertEqual(messages[0].speedMps, 0)
         self.assertEqual(messages[0].validUntilMonoTime, 0)
 
+  def test_park_pauses_before_camera_and_resumes_in_forward_gear(self):
+    self.sm.logMonoTime['drivingModelData'] = 1_000_000_000
+    with patch.object(producer, 'vision_drive_ready', side_effect=[False], return_value=True) as ready:
+      def resume_after_park(_):
+        ready.side_effect = None
+
+      # Let the parked pause return to the main loop before the first road frame.
+      camera, core, messages = self.run_frame({VisionStreamType.VISION_STREAM_NARROW_ROAD},
+                                              on_sleep=resume_after_park)
+    camera.assert_called_once()
+    core.observe.assert_called_once()
+    self.assertEqual([str(message.status) for message in messages], ['unavailable', 'valid'])
+
   def test_model_loss_during_inference_cannot_renew_result(self):
     healthy = (True, True, 0, 0)
     _, core, messages = self.run_frame({VisionStreamType.VISION_STREAM_NARROW_ROAD},
@@ -221,7 +235,7 @@ class TestVisionProducer(unittest.TestCase):
       messages.append(messaging.log_from_bytes(event.to_bytes()).slcVisionObservation.vision)
 
     opencv = Mock()
-    opencv.cvtColor.side_effect = lambda array, _format: array.copy()
+    opencv.cvtColorTwoPlane.side_effect = lambda y, uv, _format: y.copy()
     with patch('msgq.visionipc.VisionIpcClient', camera), \
          patch('openpilot.common.params.Params', return_value=SimpleNamespace(get_bool=lambda _: False)), \
          patch.object(messaging, 'PubMaster', return_value=SimpleNamespace(send=send)), \
@@ -232,7 +246,7 @@ class TestVisionProducer(unittest.TestCase):
          self.assertRaises(EndProducer):
       producer.main()
     self.assertEqual(released, [12, 13, 14, 15, 16, 17])
-    self.assertEqual(opencv.cvtColor.call_count, 2)
+    self.assertEqual(opencv.cvtColorTwoPlane.call_count, 2)
     self.assertEqual(core.observe.call_count, 2)
     self.assertEqual([str(message.status) for message in messages], ['unknown', 'stale', 'unavailable', 'unknown'])
     self.assertEqual(messages[2].validUntilMonoTime, 0)
@@ -385,6 +399,55 @@ class TestVisionProducer(unittest.TestCase):
     for processing in (300_000_000, 1_250_000_000, producer.BUSY_INFERENCE_INTERVAL_NS):
       self.assertEqual(interval(processing, 1_000_000_000, 1_100_000_000), processing)
 
+  def test_coexistence_bounds_followup_and_respects_slow_processing(self):
+    interval = producer._inference_interval_ns
+    for last_detection, expected in ((0, 800_000_000), (1_000_000_000, 400_000_000)):
+      self.assertEqual(interval(0, last_detection, 1_100_000_000, coexistence=True), expected)
+    self.assertEqual(interval(1_250_000_000, 0, 2_000_000_000, coexistence=True), 1_250_000_000)
+    self.assertEqual(interval(producer.BUSY_INFERENCE_INTERVAL_NS, 1_000_000_000, 1_100_000_000,
+                              coexistence=True), producer.BUSY_INFERENCE_INTERVAL_NS)
+    self.assertEqual(interval(0, 0, 2_000_000_000, coexistence=False), producer.INFERENCE_INTERVAL_NS)
+
+  def test_slow_dsp_retry_pays_back_shortened_wait(self):
+    cooldown = producer._processing_cooldown_ns
+    start = 5_000_000_000
+    self.assertEqual(cooldown(1_000_000_000, start, 0), (2_500_000_000, 0))
+    self.assertEqual(cooldown(500_000_000, start, 0, dsp_followup=True), (1_250_000_000, 0))
+    self.assertEqual(cooldown(600_000_000, start, 0, dsp_followup=True), (960_000_000, 6_500_000_000))
+    retry, repay = cooldown(1_000_000_000, start, 0, dsp_followup=True)
+    self.assertEqual(retry, 1_350_000_000)
+    self.assertEqual(repay, 7_500_000_000)
+    self.assertEqual(cooldown(300_000_000, start + retry, repay, dsp_followup=True), (1_900_000_000, 0))
+    self.assertEqual(cooldown(1_700_000_000, start, 0, dsp_followup=True), (1_800_000_000, 8_000_000_000))
+    self.assertEqual(cooldown(1_700_000_000, start + retry, repay), (producer.BUSY_INFERENCE_INTERVAL_NS, 0))
+
+  def test_coexistence_followup_confirms_with_static_floor(self):
+    core = VisionModelCore.__new__(VisionModelCore)
+    core.history = deque()
+    core.reset()
+    frame = np.zeros((2, 2, 3))
+    with patch.object(core, 'infer', side_effect=[Detection(55, .60), Detection(55, .76)]):
+      self.assertIsNone(core.observe(frame, now=5.))
+      interval = producer._inference_interval_ns(300_000_000, int(core.last_detection_at * 1e9), 5_000_000_000,
+                                                 coexistence=True)
+      self.assertEqual(core.observe(frame, now=5. + interval / 1e9), (55, .76, 2, 1))
+
+  def test_coexistence_changes_apply_at_settings_refresh(self):
+    for initial, refreshed in ((False, True), (True, False)):
+      with self.subTest(initial=initial), \
+           patch.object(producer, '_place_inference', side_effect=[initial, refreshed]):
+        _, core, messages = self.run_frame({VisionStreamType.VISION_STREAM_NARROW_ROAD})
+        self.assertEqual([call.args for call in core.set_coexistence.call_args_list], [(initial,), (refreshed,)])
+        self.assertEqual(str(messages[0].status), 'valid')
+
+  def test_coexistence_still_rejects_expired_results(self):
+    with patch.object(producer, '_place_inference', return_value=True):
+      _, core, messages = self.run_frame({VisionStreamType.VISION_STREAM_NARROW_ROAD},
+                                        completion_age_ns=2_000_000_001)
+    core.observe.assert_called_once()
+    self.assertEqual(str(messages[0].status), 'stale')
+    self.assertEqual(messages[0].validUntilMonoTime, 0)
+
   def test_only_usable_detector_reads_renew_followup_and_reset_clears_it(self):
     core = VisionModelCore.__new__(VisionModelCore)
     core.stop_detections = ()
@@ -401,7 +464,7 @@ class TestVisionProducer(unittest.TestCase):
     core.reset()
     self.assertEqual(core.last_detection_at, 0.)
 
-  def cooldown_messages(self, *, processing_ns=500_000_000, heartbeat_failure=None, metric=False, numeric=True, stops=()):
+  def cooldown_messages(self, *, processing_ns=500_000_000, heartbeat_failure=None, metric=False, numeric=True, stops=(), coexistence=False):
     core = VisionModelCore.__new__(VisionModelCore)
     core.stop_detections = stops
     core.is_metric = metric
@@ -412,6 +475,8 @@ class TestVisionProducer(unittest.TestCase):
     camera = Mock(return_value=client)
     road = {VisionStreamType.VISION_STREAM_NARROW_ROAD}
     sources = (1_000_000_000, 1_550_000_000, 1_800_000_000, 2_000_000_000, 2_200_000_000, 2_250_000_000)
+    if coexistence:
+      sources = (1_000_000_000, 1_300_000_000, 1_400_000_000, 1_500_000_000, 1_600_000_000, 1_700_000_000)
     if heartbeat_failure == 'camera':
       sources = (1_000_000_000, 1_550_000_000, 1_800_000_000, 2_150_000_000, 2_200_000_000, 2_250_000_000)
     if processing_ns == 1_200_000_000:
@@ -449,7 +514,8 @@ class TestVisionProducer(unittest.TestCase):
       wire = messaging.log_from_bytes(event.to_bytes()).slcVisionObservation.vision
       messages.append((wire, current[2]))
 
-    with patch('msgq.visionipc.VisionIpcClient', camera), \
+    with patch.object(producer, '_place_inference', return_value=coexistence), \
+         patch('msgq.visionipc.VisionIpcClient', camera), \
          patch('openpilot.common.params.Params', return_value=SimpleNamespace(get_bool=lambda _: metric)), \
          patch.object(messaging, 'PubMaster', return_value=SimpleNamespace(send=send)), \
          patch.object(producer, 'VisionModelCore', return_value=core), \
@@ -462,7 +528,19 @@ class TestVisionProducer(unittest.TestCase):
       producer.main()
     self.assertEqual(infer.call_count, 2)
     self.assertEqual(convert.call_count, 2)
+    if coexistence:
+      self.assertEqual([call.args[0][2] for call in convert.call_args_list], [0, 2])
     return messages
+
+  def test_coexistence_skips_expensive_conversion_and_keeps_stop_heartbeats(self):
+    stop = SimpleNamespace(confidence=.8, bbox=(0, 0, 2, 2))
+    messages = self.cooldown_messages(processing_ns=100_000_000, stops=(stop,), coexistence=True)
+    heartbeats = [(event, stamp) for event, stamp in messages if 1_100_000_000 < stamp < 1_400_000_000]
+    self.assertTrue(heartbeats)
+    for event, _ in heartbeats:
+      self.assertEqual(str(event.stopSigns.status), 'valid')
+      self.assertEqual(event.stopSigns.observedMonoTime, 1_000_000_000)
+      self.assertEqual(event.stopSigns.validUntilMonoTime, 2_500_000_000)
 
   def test_stop_heartbeat_does_not_require_a_numeric_speed_read(self):
     stop = SimpleNamespace(confidence=.8, bbox=(0, 0, 2, 2))

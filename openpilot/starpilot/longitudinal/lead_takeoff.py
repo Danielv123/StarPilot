@@ -6,8 +6,13 @@ This does not modify MPC costs, obstacles, trajectories or ordinary following.
 from dataclasses import dataclass
 import math
 
+from opendbc.car.toyota.values import CAR as TOYOTA, ToyotaFlags
+from openpilot.starpilot.longitudinal.toyota_output_policy import corolla_eligible
+
 BREAKAWAY_MIN_DISTANCE = 3.75
 BREAKAWAY_MIN_LEAD_SPEED = .6
+SAME_LEAD_DISTANCE = 1.
+SAME_LEAD_SPEED = .6
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,8 @@ class Frame:
   follow_seconds: float
   leads: tuple[Lead, ...]
   blocked: bool = False
+  maximum_breakaway: bool = True
+  track_swap_tolerant: bool = False
 
 
 def confident(lead, speed):
@@ -69,6 +76,7 @@ class LeadTakeoff:
 
   def reset(self):
     self.key = None
+    self.last_lead = None
     self.last_ns = 0
     self.last_model_ns = 0
     self.confident_since = None
@@ -101,9 +109,15 @@ class LeadTakeoff:
       self.reset()
       return target, should_stop
     key = (f.drive_id, lead.identity)
-    if key != self.key or f.now_ns <= self.last_ns or f.now_ns - self.last_ns > 150_000_000 or f.model_ns <= self.last_model_ns:
+    # One car can hold two radar tracks; a swap between them is still the same lead.
+    swapped = (f.track_swap_tolerant and self.key is not None and key != self.key and key[0] == self.key[0] and
+               self.last_lead is not None and lead.radar and abs(lead.distance - self.last_lead[0]) <= SAME_LEAD_DISTANCE and
+               abs(lead.speed - self.last_lead[1]) <= SAME_LEAD_SPEED)
+    if ((key != self.key and not swapped) or f.now_ns <= self.last_ns or f.now_ns - self.last_ns > 150_000_000 or
+        f.model_ns <= self.last_model_ns):
       self.reset()
-      self.key = key
+    self.key = key
+    self.last_lead = (lead.distance, lead.speed)
     self.last_ns, self.last_model_ns = f.now_ns, f.model_ns
     safe_release = (lead.credible(.95) and abs(lead.lateral) <= 1. and lead.distance >= 3. and
                     lead.speed >= .55 and lead.speed - f.speed >= .25 and lead.acceleration >= -.15 and f.speed <= 1.5)
@@ -149,7 +163,8 @@ class LeadTakeoff:
     result = max(target, bounded)
     # Modern stop threshold is .1 m/s²: a lower saved/physical cap cannot prove release.
     output_stop = False if bounded >= .1 else should_stop
-    if (f.standstill and not output_stop and lead.distance >= BREAKAWAY_MIN_DISTANCE and
+    # Gas Highlander TSS2 keeps the departure floor instead of a maximum-accel pulse.
+    if (f.maximum_breakaway and f.standstill and not output_stop and lead.distance >= BREAKAWAY_MIN_DISTANCE and
         lead.speed >= BREAKAWAY_MIN_LEAD_SPEED and lead.speed - f.speed >= .25 and lead.acceleration >= -.2):
       result = max(result, f.acceleration_max)
     if self.previous_should_stop and not output_stop and release_ready:
@@ -185,6 +200,9 @@ def project(sm, cp, *, now_ns, drive_id, stop_plan, acceleration_max, mpc_accel,
     return Frame(now_ns, int(sm.logMonoTime['modelV2']), drive_id, bool(eligible), bool(car.standstill),
                  float(car.vEgo), float(model.action.desiredAcceleration), float(mpc_accel), float(acceleration_max),
                  float(follow_seconds), leads, bool(blocked or not light_current or stop_plan.takeoff_light or
-                                                  stop_plan.forcing or stop_plan.should_stop or conflict))
+                                                  stop_plan.forcing or stop_plan.should_stop or conflict),
+                 maximum_breakaway=(getattr(cp, "carFingerprint", "") != TOYOTA.TOYOTA_HIGHLANDER_TSS2 or
+                                    bool(getattr(cp, "flags", 0) & ToyotaFlags.HYBRID)),
+                 track_swap_tolerant=corolla_eligible(cp))
   except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RuntimeError):
     return None

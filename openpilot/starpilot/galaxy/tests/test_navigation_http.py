@@ -18,7 +18,27 @@ from openpilot.starpilot.navigation.owner import NavigationOwner
 PLACE = {'name': 'Library', 'latitude': 41.1, 'longitude': -88.2}
 
 
-class NavigationHttpTest(unittest.TestCase):
+class NavigationHttpFixture(unittest.TestCase):
+  def request(self, path='/api/auth/session', *, payload=None, remote=False, cookie=None, origin=None):
+    server = self.remote if remote else self.local
+    assert server is not None
+    host = f'{self.slug}.devices.local' if remote else f'127.0.0.1:{server.server_port}'
+    headers = {'Host': host}
+    if cookie is not None:
+      headers['Cookie'] = cookie
+    if payload is not None:
+      headers.update({'Content-Type': 'application/json', 'Origin': origin or ('https://galaxy.firestar.link' if remote else f'http://{host}')})
+    connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+    try:
+      connection.request('POST' if payload is not None else 'GET', path,
+                         json.dumps(payload) if payload is not None else None, headers)
+      response = connection.getresponse()
+      return response.status, json.loads(response.read()), dict(response.getheaders())
+    finally:
+      connection.close()
+
+
+class NavigationHttpTest(NavigationHttpFixture):
   def setUp(self):
     temporary = tempfile.TemporaryDirectory()
     self.addCleanup(temporary.cleanup)
@@ -49,22 +69,6 @@ class NavigationHttpTest(unittest.TestCase):
       thread.join(timeout=2)
       server.server_close()
 
-  def request(self, path='/api/auth/session', *, payload=None, remote=False, cookie=None, origin=None):
-    server = self.remote if remote else self.local
-    host = f'{self.slug}.devices.local' if remote else f'127.0.0.1:{server.server_port}'
-    headers = {'Host': host}
-    if cookie is not None:
-      headers['Cookie'] = cookie
-    if payload is not None:
-      headers.update({'Content-Type': 'application/json', 'Origin': origin or ('https://galaxy.firestar.link' if remote else f'http://{host}')})
-    connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
-    try:
-      connection.request('POST' if payload is not None else 'GET', path,
-                         json.dumps(payload) if payload is not None else None, headers)
-      response = connection.getresponse()
-      return response.status, json.loads(response.read()), dict(response.getheaders())
-    finally:
-      connection.close()
 
   def test_map_tiles_recheck_authentication_after_provider(self):
     def tile(*args):
@@ -145,6 +149,26 @@ class NavigationHttpTest(unittest.TestCase):
     self.assertEqual(self.request('/api/navigation/action', payload={'action':'selectRoute','revision':revision,'index':0},
                                   remote=True,cookie=self.remote_cookie)[0],409)
 
+  def test_iphone_route_is_accepted_while_driving_with_a_large_body(self):
+    self.action('configure', patch={'enabled': True, 'token': 'pk.test'})
+    self.action('select', destination=PLACE)
+    self.parked = False
+    points = [[-88.2 - 0.05 + index * 0.00001, 41.1] for index in range(5001)]
+    route = {'distance': 4200., 'duration': 300., 'geometry': {'coordinates': points}, 'legs': [{'steps': [
+      {'distance': 4200., 'duration': 300., 'maneuver': {'type': 'depart', 'instruction': 'Head east', 'modifier': 'none'}},
+      {'distance': 0., 'duration': 0., 'maneuver': {'type': 'arrive', 'instruction': 'You have arrived', 'modifier': 'none'}}]}]}
+    payload = {'revision': self.navigation.snapshot()['revision'], 'phoneRoute': {'version': 1, 'route': route}, 'destination': PLACE}
+    self.assertGreater(len(json.dumps(payload)), 4096)
+    status, body, _ = self.request('/api/navigation/phone-trip', payload=payload, cookie=self.local_cookie)
+    self.assertEqual(status, 200)
+    self.assertEqual((body['activeRouteSource'], body['destination']['name']), ('iphone', 'Library'))
+    self.assertNotIn('pk.test', json.dumps(body))
+    status, body, _ = self.request('/api/navigation/phone-trip', payload=payload, cookie=self.local_cookie)
+    self.assertEqual(status, 409)
+    self.assertTrue(body['error'].startswith('Navigation changed'))
+    self.assertEqual(self.request('/api/navigation/phone-trip', payload={**payload, 'extra': 1}, cookie=self.local_cookie)[0], 400)
+    self.assertEqual(self.request('/api/navigation/phone-trip', payload=payload, remote=True)[0], 401)
+
   def test_gateway_auth_and_origin_are_required(self):
     self.assertEqual(self.request('/api/navigation/status', remote=True)[0], 401)
     self.assertEqual(self.request('/api/navigation/status', remote=True, cookie=self.local_cookie)[0], 401)
@@ -159,6 +183,14 @@ class NavigationHttpTest(unittest.TestCase):
     self.assertFalse(self.navigation.snapshot()['hasKey'])
     self.assertEqual(self.action('configure', patch={'enabled': True})[0], 200)
     self.assertEqual(self.action('select', destination=PLACE)[0], 200)
+
+  def test_turn_slowdown_requires_parked(self):
+    self.parked = False
+    self.assertEqual(self.action('configure', patch={'turnSlowdownPercent': 100})[0], 409)
+    self.assertEqual(self.navigation.snapshot()['turnSlowdownPercent'], 50)
+    self.parked = True
+    status, body, _ = self.action('configure', patch={'turnSlowdownPercent': 100})
+    self.assertEqual((status, body['turnSlowdownPercent']), (200, 100))
 
   def test_google_key_needs_parked_and_test_key_reports_without_leaking(self):
     key = 'AIzaSyFixtureKey_0123456789abcdef'
@@ -272,7 +304,9 @@ class NavigationHttpTest(unittest.TestCase):
     self.assertNotIn('Coffee Shop',self.navigation.path.read_text())
     self.assertNotIn('pk.synthetic',json.dumps(result))
     self.assertEqual(self.action('selectPlace',id=identity,searchId=search['searchId'])[0],400)
-    self.assertEqual(self.action('favorite',destination=result['destination'],label='work')[0],400)
+    status, kept, _ = self.action('favorite',destination=result['destination'],label='work')
+    self.assertEqual((status,kept['destination']['temporary'],kept['favorites'][0]['name']),(200,True,'Coffee Shop'))
+    self.assertEqual(self.action('removeFavorite',id=kept['favorites'][0]['id'])[1]['favorites'],[])
     status, saved, _ = self.action('favorite',destination={'name':'Work address','latitude':41.,'longitude':-91.},label='work')
     self.assertEqual(status,200)
     self.assertEqual(saved['favorites'][0]['label'],'work')
@@ -306,17 +340,18 @@ class NavigationHttpTest(unittest.TestCase):
           patch('openpilot.starpilot.navigation.owner.response_json', return_value=suggestion)):
       self.assertEqual(self.request('/api/navigation/search',payload=search(),cookie=self.local_cookie)[1]['provider'], 'mapbox')
 
-  def test_temporary_search_result_cannot_be_saved(self):
+  def test_search_result_can_be_saved(self):
     self.action('configure', patch={'token':'pk.synthetic','enabled':True})
     search = {'query':'coffee', 'searchId':str(uuid.uuid4()), 'clientId':str(uuid.uuid4())}
-    suggestion = {'suggestions':[{'mapbox_id':'poi/id','name':'Coffee Shop','feature_type':'poi'}]}
-    with patch('openpilot.starpilot.navigation.owner.response_json',return_value=suggestion) as provider:
+    poi = {'mapbox_id':'poi/id','name':'Coffee Shop','feature_type':'poi'}
+    feature = {'features':[{'properties':poi, 'geometry':{'coordinates':[-90.,40.]}}]}
+    with patch('openpilot.starpilot.navigation.owner.response_json',side_effect=[{'suggestions':[poi]}, feature]) as provider:
       self.assertEqual(self.request('/api/navigation/search',payload=search,cookie=self.local_cookie)[0],200)
       status, body, _ = self.action('favoritePlace',id='poi/id',searchId=search['searchId'],label='home')
-      self.assertEqual(status,400)
-      self.assertIn('cannot be saved',body['error'])
-      self.assertEqual(provider.call_count,1)
-    self.assertEqual(self.navigation.read()['favorites'],[])
+      self.assertEqual(status,200)
+      self.assertEqual(provider.call_count,2)
+    self.assertEqual([(row['name'], row['label']) for row in body['favorites']], [('Coffee Shop', 'home')])
+    self.assertEqual([row['name'] for row in self.navigation.read()['favorites']], ['Coffee Shop'])
 
   def test_status_poll_with_route_key_omits_unchanged_route(self):
     self.action('configure', patch={'token':'pk.synthetic','enabled':True})

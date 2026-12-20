@@ -2236,9 +2236,9 @@ msgstr "{}이(가) 수행하는 동작을 지정합니다."
 msgid "Assists automatic resume from a cruise-controlled stop when fresh lead and stopping information allow it."
 msgstr "새로운 선행 차량 및 정지 정보가 허용할 때 크루즈 제어 정지 상태에서 자동 재출발을 보조합니다."
 
-#: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Assists lead departure and standstill hold with factory ACC. Applies after the next startup."
-msgstr "순정 ACC를 사용하여 선행 차량 출발과 정차 유지를 보조합니다. 다음 시작 후 적용됩니다."
+#: openpilot/starpilot/ui/vehicle_feature_rows.py
+msgid "Helps factory ACC hold at a standstill. Factory ACC handles resuming. Applies after the next startup."
+msgstr "순정 어댑티브 크루즈 컨트롤(ACC)이 정차를 유지하도록 보조합니다. 재출발은 순정 ACC가 제어합니다. 다음 시동부터 적용됩니다."
 
 #: openpilot/starpilot/galaxy/web/js/logs.js
 #: openpilot/starpilot/galaxy/web/js/sentry.js
@@ -2673,12 +2673,12 @@ msgid "Button test shows input without running its action."
 msgstr "버튼 테스트는 동작을 실행하지 않고 입력을 표시합니다."
 
 #: openpilot/starpilot/ui/appearance_owner.py
-msgid "C4 amber signal border"
-msgstr "C4 황색 방향지시등 테두리"
-
-#: openpilot/starpilot/ui/appearance_owner.py
 msgid "C4 red blind-spot border"
 msgstr "C4 빨간색 사각지대 테두리"
+
+#: openpilot/starpilot/ui/appearance_owner.py
+msgid "C4 turn signal animation"
+msgstr "C4 방향지시등 애니메이션"
 
 #: openpilot/starpilot/galaxy/web/js/spotify.js
 #: openpilot/starpilot/galaxy/web/js/starport.js
@@ -3404,8 +3404,8 @@ msgid "Chooses the camera view shown on the driving screen."
 msgstr "주행 화면에 표시할 카메라 보기를 선택합니다."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the first source checked for a fresh speed limit."
-msgstr "새 제한 속도를 확인할 첫 번째 출처를 선택합니다."
+msgid "Chooses where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "SLC가 제한 속도를 가져올 출처를 선택합니다. SLC는 항상 모든 출처 중 가장 최근의 제한 속도를 사용합니다. 동시에 들어오면 이 출처가 우선합니다."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the native Ford steering controller or the supported BluePilot angle controller."
@@ -3416,8 +3416,8 @@ msgid "Chooses the sounds used for driving alerts and chimes."
 msgstr "주행 알림 및 차임에 사용할 소리를 선택합니다."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
-msgid "Chooses the source used when the primary source has no fresh speed limit."
-msgstr "기본 출처에 새로운 제한 속도가 없을 때 사용할 출처를 선택합니다."
+msgid "Chooses a second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "SLC가 제한 속도를 가져올 두 번째 출처를 선택합니다. 새 제한 속도는 기본 출처와 똑같이 사용됩니다. 사용하지 않으려면 '꺼짐'을 선택하세요."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Chooses the stock steering controller or the vehicle-specific StarPilot controller."
@@ -9174,8 +9174,8 @@ msgid "Plots & Analysis"
 msgstr "그래프 및 분석"
 
 #: openpilot/starpilot/galaxy/web/js/models.js
-msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's RDFv4."
-msgstr "Polaris 모델은 comma가 제작하거나 보증하지 않습니다. comma의 RDFv4를 커뮤니티가 미세 조정한 모델입니다."
+msgid "Polaris models aren't made or endorsed by comma. They're community fine-tunes of comma's driving models."
+msgstr "Polaris 모델은 comma가 제작하거나 보증하지 않습니다. comma의 주행 모델을 커뮤니티가 미세 조정한 모델입니다."
 
 #: openpilot/starpilot/galaxy/web/js/plots.js
 msgid "Poor"
@@ -14547,8 +14547,8 @@ msgid "Use this code on the device:"
 msgstr "기기에서 이 코드를 사용하세요:"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source when the primary source is unavailable"
-msgstr "기본 출처를 사용할 수 없을 때 이 출처 사용"
+msgid "A second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it."
+msgstr "SLC가 제한 속도를 가져오는 두 번째 출처입니다. 새 제한 속도는 기본 출처와 똑같이 사용됩니다. 사용하지 않으려면 '꺼짐'을 선택하세요."
 
 #: openpilot/starpilot/ui/torque_feature.py
 msgid "Use vehicle values for this model"
@@ -19596,8 +19596,8 @@ msgid "show speed limits"
 msgstr "제한 속도 표시"
 
 #: openpilot/starpilot/ui/appearance_compact.py
-msgid "shown above the lead marker"
-msgstr "선행 차량 표시 위에 표시됨"
+msgid "shown below the lead line"
+msgstr "선행 차량 선 아래에 표시됨"
 
 #: openpilot/starpilot/ui/onroad_customization.py
 msgid "side camera"
@@ -23116,8 +23116,8 @@ msgid "Upper boundary excluded; displayed ranges rounded to whole speeds. Unsafe
 msgstr "상한 경계는 제외됩니다. 표시된 범위는 정수 속도로 반올림됩니다. 안전하지 않은 감소에는 보정 전 제한 속도를 사용합니다"
 
 #: openpilot/starpilot/ui/feature_settings_owner.py
-msgid "Use this source first; try the secondary source when it is unavailable"
-msgstr "이 출처를 먼저 사용하고 사용할 수 없으면 보조 출처를 시도합니다"
+msgid "Where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins."
+msgstr "SLC가 제한 속도를 가져오는 출처입니다. SLC는 항상 모든 출처 중 가장 최근의 제한 속도를 사용합니다. 동시에 들어오면 이 출처가 우선합니다."
 
 #: openpilot/starpilot/galaxy/setting_descriptions.py
 msgid "Use vision-only adaptive cruise control instead of radar-assisted lead detection. Requires StarPilot longitudinal control. Applies next drive; radar faults and safety checks remain active."
@@ -23486,3 +23486,208 @@ msgstr "신호등에서의 정차 동작을 개선하고 감지된 정지 표지
 msgid "Enhanced Stops"
 msgstr "향상된 정차"
 
+msgid "Blind Spot Camera & Preview"
+msgstr "사각지대 카메라 및 미리보기"
+
+msgid "Blind Spot Camera & Preview saved settings"
+msgstr "사각지대 카메라 및 미리보기의 저장된 설정"
+
+msgid "Setup & Settings"
+msgstr "설치 및 설정"
+
+msgid "Show onroad · Big & Small UI"
+msgstr "주행 중 표시 · 대형 및 소형 UI"
+
+msgid "Speed & longitudinal"
+msgstr "속도 및 종방향 제어"
+
+msgid "Spotify & Phone Audio"
+msgstr "Spotify 및 휴대폰 오디오"
+
+msgid "Steering & Torque"
+msgstr "조향 및 토크"
+
+msgid "Steering & buttons"
+msgstr "조향 및 버튼"
+
+msgid "Storage & Account"
+msgstr "저장 공간 및 계정"
+
+msgid "End to End"
+msgstr "엔드투엔드"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor Type"
+msgstr "레이더 기증 차종"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S pre-facelift"
+msgstr "Model S (페이스리프트 전)"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model S facelift"
+msgstr "Model S (페이스리프트)"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Model X"
+msgstr "Model X"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor EPAS Type"
+msgstr "레이더 기증 차량 EPAS 유형"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Radar Donor VIN"
+msgstr "레이더 기증 차량 VIN"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read Radar VIN"
+msgstr "레이더 VIN 읽기"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "READ"
+msgstr "읽기"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Ignore Radar Hardware Fault"
+msgstr "레이더 하드웨어 오류 무시"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Reading"
+msgstr "읽는 중"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Saved: applies after restart"
+msgstr "저장됨: 다시 시작하면 적용"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Disengage first"
+msgstr "먼저 해제하세요"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Shift to Park to read"
+msgstr "읽으려면 P로 변속하세요"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No answer from the radar"
+msgstr "레이더 응답 없음"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read failed"
+msgstr "읽기 실패"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for the next car start"
+msgstr "다음 차량 시동을 기다리는 중"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Requested"
+msgstr "요청됨"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "17 letters and digits. Leave empty for a radar from this car."
+msgstr "영문자와 숫자 17자. 이 차량의 레이더라면 비워 두세요."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "That is not a VIN. Enter 17 letters and digits, or leave it empty."
+msgstr "VIN이 아닙니다. 영문자와 숫자 17자를 입력하거나 비워 두세요."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Turn the car off to change the donor VIN."
+msgstr "기증 차량 VIN을 변경하려면 차량을 끄세요."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read the VIN stored in the radar? Keep the car on and parked; engaging stops the read."
+msgstr "레이더에 저장된 VIN을 읽을까요? 차량을 켠 채로 주차해 두세요. 작동시키면 읽기가 중지됩니다."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read"
+msgstr "읽기"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Waiting for gateway"
+msgstr "게이트웨이 대기 중"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Fault"
+msgstr "고장"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Frozen"
+msgstr "멈춤"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "CAN error"
+msgstr "CAN 오류"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejected"
+msgstr "거부됨"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "SGU fault"
+msgstr "SGU 고장"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks"
+msgstr "타깃 없음"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Live Radar"
+msgstr "실시간 레이더"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Read-only. openpilot keeps running."
+msgstr "읽기 전용. openpilot은 계속 작동합니다."
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Align"
+msgstr "정렬"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "All tracks"
+msgstr "모든 타깃"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Alignment area"
+msgstr "정렬 영역"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No radar tracks"
+msgstr "레이더 타깃 없음"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "No tracks in the alignment area"
+msgstr "정렬 영역에 타깃 없음"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Rejects"
+msgstr "거부 사유"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Car config"
+msgstr "차량 구성"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Lamps"
+msgstr "경고등"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Data"
+msgstr "데이터"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "HW fault"
+msgstr "HW 고장"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Sensor dirty"
+msgstr "센서 오염"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Tracks"
+msgstr "타깃"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Age"
+msgstr "경과"

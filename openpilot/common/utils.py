@@ -70,7 +70,8 @@ class MovingAverage:
     self.index = (self.index + 1) % self.window_size
 
     # Track the number of added values (for partial windows)
-    self.count = min(self.count + 1, self.window_size)
+    if self.count < self.window_size:
+      self.count += 1
 
   def get_average(self) -> float:
     if self.count == 0:
@@ -246,16 +247,15 @@ def retry(attempts=3, delay=1.0, ignore_failure=False):
   def decorator(func):
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-      for _ in range(attempts):
+      for i in range(attempts):
         try:
           return func(*args, **kwargs)
-        except Exception:
+        except Exception as e:
           print(f"{func.__name__} failed, trying again")
           time.sleep(delay)
+          if i == attempts - 1 and not ignore_failure:
+            raise Exception(f"{func.__name__} failed after retry") from e
 
-      if ignore_failure:
-        print(f"{func.__name__} failed after retry")
-      else:
-        raise Exception(f"{func.__name__} failed after retry")
+      print(f"{func.__name__} failed after retry")
     return wrapper
   return decorator

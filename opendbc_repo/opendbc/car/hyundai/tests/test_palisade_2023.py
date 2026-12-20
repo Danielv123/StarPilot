@@ -23,15 +23,21 @@ def params(topology='hdai', *, adas=False, alpha=False, release=False):
   return CarInterface.get_params(CAR.HYUNDAI_PALISADE_2023, fp, fw, alpha, release, False)
 
 
-def feed(ci, tick, *, main=True, cruise=1, display=0, gas=False, brake=False, torque=0):
+def feed(ci, tick, *, main=True, cruise=1, display=0, gas=False, brake=False, torque=0, camera=True, button=0):
   packer = CANPacker(DBC[ci.CP.carFingerprint][Bus.pt])
   messages = []
   for parser in ci.can_parsers.values():
     for address in parser.addresses:
+      if address == 0x2A4 and camera is False:
+        continue
       message = parser.dbc.addr_to_msg[address]
       values = {'COUNTER': tick % 16} if 'COUNTER' in message.sigs else {}
+      if address == 0x2A4 and type(camera) is int:
+        values['COUNTER'] = camera
       if message.name == 'SCC12':
         values.update(MainMode_ACC=int(main), ACCMode=cruise, SCCInfoDisplay=display, VSetDis=90)
+      elif message.name == 'CLU11':
+        values['CF_Clu_CruiseSwState'] = button
       elif message.name == 'EMS16':
         values['CF_Ems_AclAct'] = int(gas)
       elif message.name == 'TCS13':
@@ -100,13 +106,14 @@ class TestPalisade2023(unittest.TestCase):
       command.hudControl.setSpeed = 25.
       previous = 0
       for tick in range(20):
+        feed(ci, tick + 12, camera=12 + (tick + 3) // 5 if tick == 0 or tick % 5 == 2 else False)
         actuators, messages = ci.apply(command.as_reader(), 1_200_000_000 + tick * 10_000_000)
         self.assertEqual(actuators.torqueOutputCan - previous, 3 if topology == 'hdaii' else 2)
         previous = actuators.torqueOutputCan
         addresses = {a for a, _, _ in messages}
         self.assertFalse(addresses & {0x420, 0x421, 0x389, 0x7D0, 0x730})
         if topology == 'hdaii':
-          self.assertEqual(addresses, {0x50, 0x2A4} if tick % 5 == 0 else {0x50})
+          self.assertEqual(addresses, {0x50, 0x2A4} if tick in (0, 7, 12, 17) else {0x50})
           self.assertTrue(all(bus == 0 for _, _, bus in messages))
         else:
           self.assertEqual(addresses, {0x340, 0x364})
@@ -122,6 +129,37 @@ class TestPalisade2023(unittest.TestCase):
       command.latActive = False
       actuators, _ = ci.apply(command.as_reader(), 1_500_000_000)
       self.assertEqual(actuators.torqueOutputCan, 0)
+
+  def test_hda2_camera_copy_skips_samples_that_miss_the_send_slot(self):
+    ci = CarInterface(params('hdaii'))
+    for tick in range(12):
+      feed(ci, tick)
+    command = structs.CarControl(enabled=True, latActive=True)
+    copied = []
+    for frame in range(20):
+      tick = frame + 12
+      feed(ci, tick, camera={0: 12, 4: 13, 9: 14, 14: 15, 19: 16}.get(frame, False))
+      _, messages = ci.apply(command.as_reader(), 1_000_000_000 + tick * 10_000_000)
+      copied.extend((frame, data[2]) for address, data, _ in messages if address == 0x2A4)
+    self.assertEqual(copied, [(0, 12), (9, 14), (14, 15), (19, 16)])
+
+  def test_hda2_alpha_long_keeps_primary_steering_payload(self):
+    from opendbc.car.hyundai.blended_longitudinal import candidate_from_stock
+
+    stock = params('hdaii')
+    alpha = candidate_from_stock(stock, alpha_requested=True, native_qualified=True)
+    self.assertTrue(alpha.openpilotLongitudinalControl)
+    interfaces = [CarInterface(cp) for cp in (stock, alpha)]
+    command = structs.CarControl(enabled=True, latActive=True)
+    command.actuators.torque = .25
+    for tick in range(12):
+      steering = []
+      for ci in interfaces:
+        feed(ci, tick)
+        _, messages = ci.apply(command.as_reader(), 1_000_000_000 + tick * 10_000_000)
+        steering.append(next((data, bus) for address, data, bus in messages if address == 0x50))
+      self.assertEqual(steering[0], steering[1])
+      self.assertEqual(steering[0][0][8], 0)
 
   def test_cancel_resume_route_to_exact_pt_bus_and_sibling_params_unchanged(self):
     for topology in ('hdai', 'hdaii'):
@@ -206,3 +244,86 @@ class TestPalisade2023(unittest.TestCase):
           CarInterface._get_params(stock, CAR.HYUNDAI_PALISADE_2023, fingerprint, [], False, False, False)
           self.assertEqual(bool(stock.flags & HyundaiFlags.MIN_STEER_32_MPH), observation_bus != 0)
           self.assertEqual(stock.minSteerSpeed, 0.0 if observation_bus == 0 else 10.0)
+
+
+def test_hdai_stock_cancel_releases_steering_before_cruise_state_updates():
+  cp = params(release=True)
+  cp.flags |= HyundaiFlags.USE_FCA.value
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  command = structs.CarControl(enabled=True, latActive=True)
+  command.actuators.torque = .20
+  for tick in range(12):
+    feed(ci, tick)
+  for tick, button, host_lateral, expect_request in (
+    (12, 0, True, True),
+    (13, 4, True, False),
+    (14, 4, True, False),
+    (15, 0, True, False),
+    (16, 0, False, False),
+    (17, 0, True, True),
+  ):
+    result = feed(ci, tick, button=button)
+    assert result.cruiseState.enabled
+    command.latActive = host_lateral
+    actuators, messages = ci.apply(command.as_reader(), 1_000_000_000 + tick * 10_000_000)
+    steer = next(data for address, data, bus in messages if address == 0x340 and bus == 0)
+    assert bool(steer[3] & 8) == expect_request
+    assert bool(actuators.torqueOutputCan) == expect_request
+    assert not steer[3] & 0x10  # Cancel is a neutral command, with no torque-fault indication.
+    assert not {address for address, _, _ in messages} & {0x420, 0x421, 0x38D}
+
+
+def test_hdai_fca_stock_standby_leaves_steering_and_display_to_factory():
+  cp = params(release=True)
+  cp.flags |= HyundaiFlags.USE_FCA.value | HyundaiFlags.SEND_LFA.value
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  command = structs.CarControl()
+  for tick in range(12):
+    feed(ci, tick)
+  _, standby = ci.apply(command.as_reader(), 1_120_000_000)
+  assert not {address for address, _, _ in standby} & {0x340, 0x364, 0x485}
+  command.latActive = True
+  command.actuators.torque = .2
+  feed(ci, 13)
+  _, steering = ci.apply(command.as_reader(), 1_130_000_000)
+  assert any(address == 0x340 and bool(data[3] & 8) for address, data, _ in steering)
+  previous = next(data[4] >> 4 for address, data, _ in steering if address == 0x340)
+  for tick in range(14, 55):
+    command.latActive = tick not in (16, 17, 18, 34)
+    feed(ci, tick)
+    _, messages = ci.apply(command.as_reader(), 1_000_000_000 + tick * 10_000_000)
+    counters = [data[4] >> 4 for address, data, _ in messages if address == 0x340]
+    if command.latActive or tick in (16, 34):
+      if not command.latActive:
+        data = next(data for address, data, _ in messages if address == 0x340)
+        assert (int.from_bytes(data[2:4], 'little') & 0x1fff) == 1024
+        assert not {address for address, _, _ in messages} & {0x364, 0x485}
+      previous = (previous + 1) % 16
+      assert counters == [previous]
+    else:
+      assert not counters
+
+
+def test_hdai_stock_neutral_angle_pause_preserves_request_cut_and_real_faults():
+  cp = params(release=True)
+  cp.flags |= HyundaiFlags.USE_FCA.value
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  command = structs.CarControl(enabled=True, latActive=True)
+  for tick in range(12):
+    feed(ci, tick)
+  for tick, (camera_fault, eps_fault, torque) in enumerate(((0, False, 0.), (1, False, 0.), (0, True, 0.), (0, False, .2)), 12):
+    feed(ci, tick)
+    ci.CS.lkas11['CF_Lkas_ToiFlt'] = camera_fault
+    state = ci.CS.out
+    state.steeringAngleDeg = 120.
+    state.steerFaultTemporary = eps_fault
+    assert state.canValid
+    ci.CC.angle_limit_counter = 89
+    command.actuators.torque = torque
+    _, messages = ci.apply(command.as_reader(), 1_000_000_000 + tick * 10_000_000)
+    steer = next(data for address, data, bus in messages if address == 0x340 and bus == 0)
+    assert not steer[3] & 8
+    assert bool(steer[3] & 0x10) == bool(camera_fault or eps_fault or torque)

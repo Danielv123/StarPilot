@@ -6,14 +6,17 @@ from pathlib import Path
 
 from openpilot.starpilot.system.starport.identity import DATA_DIR
 from openpilot.starpilot.system.starport.display_profile import screen_geometry
-from openpilot.starpilot.ui.onroad_customization import (CEM_GAUGE_WIDGET, CLOCK_WIDGET, JETLINK_WIDGET, MODE_WIDGET,
+from openpilot.starpilot.ui.onroad_customization import (CEM_GAUGE_WIDGET, CLOCK_WIDGET, JETLINK_WIDGET, MODE_WIDGET, SIGNAL_OPACITY, SIGNAL_WIDGET,
+                                                         SIGNAL_SCALE_RANGE, SIGNAL_SIZES, UNIDEN_WIDGET, UNIDEN_DISPLAY_FIELDS, scaled_size, uniden_display,
                                                          STOPPED_TIMER_WIDGET, WEATHER_WIDGET, CEM_GAUGE_FRAME, CEM_GAUGE_INSET, MAP_MIN_SIZE, NAV_CARD_SIZE,
-                                                         SPEED_ALIGNMENTS, customization_metadata, validate_map_box, validate_widget_order)
+                                                         SPEED_ALIGNMENTS, customization_metadata, signal_size, valid_signal_scale, valid_uniden_display,
+                                                         validate_map_box, validate_widget_order)
 from openpilot.starpilot.ui.onroad_stopped_timer import timer_size
 from openpilot.starpilot.ui.onroad_torque_geometry import maximum_footprint
-from openpilot.starpilot.ui.onroad_customization import (SPEED_LAYOUT_V7, migrate_speed_layout, migrate_large_sign_layout, migrate_attached_actions_gap,
-                                                        place_attached_slc_actions, migrate_confirmation_layout)
-from openpilot.starpilot.ui.large_speed_geometry import sources_extent
+from openpilot.starpilot.ui.onroad_customization import (SPEED_LAYOUT_V7, migrate_speed_layout, migrate_large_sign_layout,
+                                                        migrate_confirmation_layout)
+from openpilot.starpilot.ui.large_speed_geometry import (CRUISE_OPACITY_RANGE, CRUISE_SCALE_RANGE, SPEED_CARD_WIDGETS, SPEED_DISPLAY_RECTS,
+                                                         cruise_size, migrate_legacy_cruise, sources_extent, speed_size, valid_cruise_scale)
 
 MAX_BYTES = 16384
 DOCUMENT_KEY = 'projection'
@@ -36,12 +39,13 @@ NOW_PLAYING_WIDGET = 'now_playing'
 NOW_PLAYING_SIZE = (520, 96)
 NOW_PLAYING_SIZES = {'small': NOW_PLAYING_SIZE, 'big': (640, 264)}
 NOW_PLAYING_OPACITY = (0, 100, 85)
-JETLINK_SIZE = (420, 84)
+JETLINK_SIZE = (420, 100)
 JETLINK_OPACITY = (0, 100, 85)
-CARD_WIDGETS = {NOW_PLAYING_WIDGET: NOW_PLAYING_OPACITY, JETLINK_WIDGET: JETLINK_OPACITY}
+CARD_WIDGETS = {NOW_PLAYING_WIDGET: NOW_PLAYING_OPACITY, JETLINK_WIDGET: JETLINK_OPACITY, SIGNAL_WIDGET: SIGNAL_OPACITY}
 # StarPort widgets the comma also draws as real editor sprites; the map stays a sketch.
-SPRITE_WIDGETS = (NAV_CARD, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, CAR_EXIT)
-PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, CAR_EXIT, 'following_distance')
+SPRITE_WIDGETS = (NAV_CARD, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT)
+PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT,
+                      'following_distance')
 
 
 class ProjectionLayoutSource:
@@ -76,12 +80,17 @@ def layout_metadata_for_viewport(viewport):
   widgets.pop(JETLINK_WIDGET)  # Big-screen only for now
   profile['widgetOrder'] = [key for key in profile['widgetOrder'] if key != JETLINK_WIDGET]
   for widget in widgets.values():
-    for field in ('bounds', 'anchorShift', 'expandable'):
+    for field in ('bounds', 'anchorShift', 'expandable', 'rotateToggle', 'horizonHome'):
       widget.pop(field, None)
-  widgets['current_speed']['default']['x'] += (width - 1860) / 2
+  widgets['current_speed'].update(label='Speed and MAX', width=580, height=300,
+                                  speedRects={layout: dict(SPEED_DISPLAY_RECTS['projection']) for layout in ('left', 'centered')})
+  widgets['current_speed']['default'].update(x=640 + (width - 1860) / 2, y=30)
+  widgets['cruise_limits'].update(label='Speed limit')
+  widgets['cruise_limits']['default'].update(x=88, y=75)
   widgets[MODE_WIDGET]['default']['x'] += (width - 1860) / 2
   widgets[CLOCK_WIDGET]['default']['x'] += (width - 1860) / 2
   widgets['steering_wheel']['default']['x'] += width - 1860
+  widgets[SIGNAL_WIDGET]['default']['x'] += width - 1860
   widgets['driver_monitor']['default']['y'] += height - 1080
   widgets['following_distance']['default']['y'] += height - 1080
   x, y, w, h = maximum_footprint(30, 30, width - 60, height - 60, width)
@@ -127,9 +136,9 @@ def layout_metadata_for_viewport(viewport):
                                  'collapseToggle': True, 'sizes': {name: list(size) for name, size in NOW_PLAYING_SIZES.items()},
                                  'default': {'x': width - 30 - NOW_PLAYING_SIZE[0], 'y': height - 30 - NOW_PLAYING_SIZE[1],
                                              'enabled': True, 'opacity': NOW_PLAYING_OPACITY[2], 'collapse': False, 'size': 'small'}}
-  widgets[JETLINK_WIDGET] = {'label': 'Jetlink status', 'kind': JETLINK_WIDGET,
+  widgets[JETLINK_WIDGET] = {'label': 'Big model', 'kind': JETLINK_WIDGET,
                              'width': JETLINK_SIZE[0], 'height': JETLINK_SIZE[1], 'colors': {},
-                             'note': 'Shown while Jetlink is on: connection, device and host processing time. Opacity sets the card background.',
+                             'note': "Big or small model driving, and Jetlink's or the Chestnut's state (else Disconnected). Opacity sets the card background.",
                              'opacity': {'min': JETLINK_OPACITY[0], 'max': JETLINK_OPACITY[1], 'default': JETLINK_OPACITY[2]},
                              'default': {'x': 30, 'y': 650, 'enabled': False, 'opacity': JETLINK_OPACITY[2]}}
   exit_w, exit_h = CAR_EXIT_SIZE
@@ -141,11 +150,10 @@ def layout_metadata_for_viewport(viewport):
     opacity = 75 if key == CAR_EXIT else 100
     widgets[key].update(opacity={'min': CAR_EXIT_MIN_OPACITY if key == CAR_EXIT else 0, 'max': 100, 'default': opacity}, backgroundToggle=True)
     widgets[key]['default'].update(opacity=opacity, background=key != CAR_EXIT)
-  # Background opacity for the cruise and speed-limit card; its text stays solid.
-  widgets['cruise_limits'].update(opacity={'min': 0, 'max': 100, 'default': 100})
-  widgets['cruise_limits']['default'].update(opacity=100)
-  profile["widgetOrder"] = [NAV_MAP, *[key for key in profile["widgetOrder"] if key not in (NAV_MAP, NAV_CARD, STOPPED_TIMER_WIDGET)],
-                            STOPPED_TIMER_WIDGET, NAV_CARD, *DISPLAY_WIDGETS, NOW_PLAYING_WIDGET, JETLINK_WIDGET, CAR_EXIT]
+  cameras = ('pip_left', 'pip_right')
+  profile["widgetOrder"] = [NAV_MAP, *[key for key in profile["widgetOrder"] if key not in (NAV_MAP, NAV_CARD, STOPPED_TIMER_WIDGET, *cameras)],
+                            STOPPED_TIMER_WIDGET, NAV_CARD, *DISPLAY_WIDGETS, NOW_PLAYING_WIDGET, JETLINK_WIDGET, *cameras, CAR_EXIT]
+  profile["runtimePreviewWidgets"].extend(key for key in SPRITE_WIDGETS if key in widgets and key not in profile["runtimePreviewWidgets"])
   return profile
 
 
@@ -154,9 +162,10 @@ def layout_metadata_for_viewport(viewport):
 DISPLAY_DEFAULTS = {'blindSpotBorder': False, 'signalBorder': False, 'blindSpotCamera': False,
                     'hidePersonalityAlerts': False, 'wheelPedalFeedback': False,
                     'leadIndicator': False, 'leadInfo': 'Off', 'speedSources': False,
-                    'speedSourcesCard': False, 'speedAlign': 'left'}
-# Lead info shown above the lead marker, in LeadInfoMode order.
-LEAD_INFO_CHOICES = ('Off', 'Distance', 'Speed')
+                    'speedSourcesCard': False, 'speedAlign': 'left', 'showMaxSpeed': True, 'hideCurrentSpeed': False,
+                    'mapNorthUp': False}
+# Lead info shown below the lead line, in LeadInfoMode order.
+LEAD_INFO_CHOICES = ('Off', 'Distance', 'Speed', 'Relative speed')
 
 
 def projection_appearance(appearance, document):
@@ -165,13 +174,14 @@ def projection_appearance(appearance, document):
   from openpilot.starpilot.ui.appearance_preferences import LeadInfoMode
   lead_indicator = document.get('leadIndicator', False) is True
   lead_info = document.get('leadInfo', 'Off')
-  # Like the comma, lead info only shows with the lead marker on.
+  # Like the comma, lead info only shows with the lead indicator on.
   lead_info_mode = LeadInfoMode(LEAD_INFO_CHOICES.index(lead_info)) if lead_indicator and lead_info in LEAD_INFO_CHOICES else LeadInfoMode.OFF
   # Camera View remains the shared saved choice; this layout has no camera override.
   return replace(appearance,
                  show_lead_indicator=lead_indicator, lead_info_mode=lead_info_mode,
                  show_blindspot_border=document.get('blindSpotBorder', False) is True,
                  show_signal_border=document.get('signalBorder', False) is True,
+                 wheel_brake_lights=False,
                  wheel_pedal_feedback=document.get('wheelPedalFeedback', False) is True)
 
 
@@ -183,7 +193,7 @@ def comma_display(appearance):
           'hidePersonalityAlerts': appearance.hide_personality_alerts is True,
           'wheelPedalFeedback': appearance.wheel_pedal_feedback is True,
           'leadIndicator': lead_indicator,
-          'leadInfo': LEAD_INFO_CHOICES[appearance.lead_info_mode] if lead_indicator else 'Off'}
+          'leadInfo': LEAD_INFO_CHOICES[int(appearance.lead_info_mode)] if lead_indicator else 'Off'}
 
 
 def default_layout(screen, display=None):
@@ -194,11 +204,9 @@ def default_layout(screen, display=None):
 def default_layout_for_viewport(viewport, display=None):
   metadata = layout_metadata_for_viewport(viewport)
   display = {**DISPLAY_DEFAULTS, **{key: value for key, value in (display or {}).items() if key in DISPLAY_DEFAULTS}}
-  result = {'version': 7, 'clock24Hour': False, 'largeUiGammaTrial': False, **display, 'canvas': {key: metadata[key] for key in ('width', 'height')},
+  return {'version': 7, 'clock24Hour': False, 'largeUiGammaTrial': False, **display, 'canvas': {key: metadata[key] for key in ('width', 'height')},
           'widgets': {key: {**widget['default'], **({'size': 192} if key == 'steering_wheel' else {})}
                       for key, widget in metadata['widgets'].items()}}
-  place_attached_slc_actions(result['widgets'], metadata['bounds'], sources_extent(result))
-  return result
 
 
 def now_playing_size(placement):
@@ -206,15 +214,23 @@ def now_playing_size(placement):
   return NOW_PLAYING_SIZES.get((placement or {}).get('size'), NOW_PLAYING_SIZE)
 
 
-def placement_size(key, widget, placement):
+def placement_size(key, widget, placement, document=None):
+  if key == 'cruise_limits':
+    return cruise_size(placement)
+  if key == 'current_speed':
+    return speed_size(document or {}, placement, projection=True)
   if key == NOW_PLAYING_WIDGET:
     return now_playing_size(placement)
+  if key == SIGNAL_WIDGET:
+    return signal_size(placement)
   if key in DISPLAY_WIDGETS and placement.get('display') == 'icons':
     return FAVORITE_ICON_SIZE, FAVORITE_ICON_SIZE
   if widget.get('resizable'):
     return (placement.get('size', widget['resizable']['default']),) * 2
   if widget.get('box'):
     return placement['width'], placement['height']
+  if key == UNIDEN_WIDGET and type(placement.get('scale')) is int:
+    return scaled_size(widget['width'], widget['height'], placement['scale'])
   return widget['width'], widget['height']
 
 
@@ -225,14 +241,14 @@ def validate_layout(value, screen):
 
 def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
   metadata = layout_metadata_for_viewport(viewport)
+  if type(value) is dict and type(value.get('widgets')) is dict and 'speed_limit_actions' in value['widgets']:
+    # Speed limit actions are part of the speed limit sign now; older layouts still carry the widget.
+    value = {**value, 'widgets': {key: placement for key, placement in value['widgets'].items() if key != 'speed_limit_actions'}}
+    if type(value.get('widgetOrder')) is list:
+      value['widgetOrder'] = [key for key in value['widgetOrder'] if key != 'speed_limit_actions']
   if type(value) is dict and type(value.get('version')) is int and value['version'] == 1 and not _legacy_geometry:
     result = validate_layout_for_viewport(value, viewport, _legacy_geometry=True)
-    card, actions = result['widgets']['cruise_limits'], result['widgets']['speed_limit_actions']
-    gap = actions['y'] - card['y']
-    migrate_speed_layout(result['widgets'], 'large', metadata['bounds'], gap if gap in (372, 425) else 232, widgets=metadata['widgets'])
-    # The intermediate v2 validator still uses its historical wider action box.
-    actions['x'] = min(actions['x'], metadata['bounds']['x'] + metadata['bounds']['width'] -
-                       max(metadata['widgets']['speed_limit_actions']['width'], SPEED_LAYOUT_V7['large']['speed_limit_actions'][0]))
+    migrate_speed_layout(result['widgets'], 'large', metadata['bounds'], widgets=metadata['widgets'])
     result['version'] = 2
     return validate_layout_for_viewport(result, viewport)
   fields = {'version', 'canvas', 'widgets'}
@@ -270,18 +286,32 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
   bounds = metadata['bounds']
   for key, widget in metadata['widgets'].items():
     placement = result['widgets'][key]
+    if key == UNIDEN_WIDGET and type(placement) is dict:
+      placement = result['widgets'][key] = uniden_display(placement)
     if key in DISPLAY_WIDGETS and type(placement) is dict:
       placement.setdefault('display', 'words')
     if key in ACTION_WIDGETS and type(placement) is dict:
       placement.setdefault('opacity', 100)
       placement.setdefault('background', True)
     if key == 'cruise_limits' and type(placement) is dict:
-      placement.setdefault('opacity', 100)
+      legacy_cruise = 'scale' not in placement
+      if legacy_cruise and placement.get('opacity') == 100:
+        placement['opacity'] = CRUISE_OPACITY_RANGE[2]
+      if placement.get('size') in ('horizontal', 'vertical') or any(field not in placement for field in ('scale', 'opacity')):
+        migrate_legacy_cruise(placement)
+    if key == 'current_speed' and type(placement) is dict:
+      placement.setdefault('scale', CRUISE_SCALE_RANGE[2])
+      placement.setdefault('opacity', CRUISE_OPACITY_RANGE[2])
     if key in CARD_WIDGETS and type(placement) is dict:
       placement.setdefault('opacity', CARD_WIDGETS[key][2])
     if key == NOW_PLAYING_WIDGET and type(placement) is dict:
       placement.setdefault('collapse', False)
       placement.setdefault('size', 'small')
+    if key == SIGNAL_WIDGET and type(placement) is dict:
+      placement.setdefault('size', 'ring')
+      placement.setdefault('scale', SIGNAL_SCALE_RANGE[2])
+      placement.setdefault('bluetooth', True)
+      placement.setdefault('wifiName', False)
     if key == 'driver_monitor' and type(placement) is dict and 'size' not in placement:
       for axis in ('x', 'y'):
         if type(placement.get(axis)) in (int, float):
@@ -296,12 +326,17 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
     fields = ({'x', 'y', 'enabled'} | ({'size'} if widget.get('resizable') else set()) |
               ({'display'} if key in DISPLAY_WIDGETS else set()) |
               ({'opacity', 'background'} if key in ACTION_WIDGETS else set()) |
-              ({'opacity'} if key == 'cruise_limits' or key in CARD_WIDGETS else set()) |
+              ({'opacity'} if key in CARD_WIDGETS else set()) |
+              ({'opacity', 'scale'} if key in SPEED_CARD_WIDGETS else set()) |
               ({'collapse', 'size'} if key == NOW_PLAYING_WIDGET else set()) |
+              ({'size', 'scale', 'bluetooth', 'wifiName'} if key == SIGNAL_WIDGET else set()) |
+              (UNIDEN_DISPLAY_FIELDS if key == UNIDEN_WIDGET else set()) |
               ({'width', 'height'} if widget.get('box') else set()) |
               ({'opacity'} if key == NAV_MAP else set()))
     if type(placement) is not dict or set(placement) != fields or type(placement['enabled']) is not bool:
       raise ValueError('Invalid projection widget')
+    if key == UNIDEN_WIDGET and not valid_uniden_display(placement):
+      raise ValueError('Invalid Uniden display settings')
     if widget.get('required') is True and placement['enabled'] is not True:
       raise ValueError('Required projection widget is disabled')
     if key in DISPLAY_WIDGETS and placement['display'] not in ('words', 'icons'):
@@ -309,8 +344,10 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
     if key in ACTION_WIDGETS and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100 or
                                   type(placement['background']) is not bool):
       raise ValueError('Invalid action widget appearance')
-    if key == 'cruise_limits' and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100):
-      raise ValueError('Invalid cruise card opacity')
+    if key in SPEED_CARD_WIDGETS and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100):
+      raise ValueError('Invalid speed card opacity')
+    if key in SPEED_CARD_WIDGETS and not valid_cruise_scale(placement):
+      raise ValueError('Invalid speed scale')
     if key in CARD_WIDGETS and (type(placement['opacity']) is not int or
                                 not CARD_WIDGETS[key][0] <= placement['opacity'] <= CARD_WIDGETS[key][1]):
       raise ValueError('Invalid card opacity')
@@ -318,6 +355,14 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
       raise ValueError('Invalid now playing collapse setting')
     if key == NOW_PLAYING_WIDGET and (type(placement['size']) is not str or placement['size'] not in NOW_PLAYING_SIZES):
       raise ValueError('Invalid now playing size')
+    if key == SIGNAL_WIDGET and (type(placement['size']) is not str or placement['size'] not in SIGNAL_SIZES):
+      raise ValueError('Invalid signal style')
+    if key == SIGNAL_WIDGET and not valid_signal_scale(placement):
+      raise ValueError('Invalid signal scale')
+    if key == SIGNAL_WIDGET and type(placement['bluetooth']) is not bool:
+      raise ValueError('Invalid signal bluetooth setting')
+    if key == SIGNAL_WIDGET and type(placement['wifiName']) is not bool:
+      raise ValueError('Invalid signal Wi-Fi name setting')
     if key == CAR_EXIT and placement['opacity'] < CAR_EXIT_MIN_OPACITY:
       raise ValueError('Exit to car opacity must be at least 25%')
     if widget.get('resizable'):
@@ -333,9 +378,10 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
         raise ValueError('Invalid projection widget aspect ratio')
     if key == NAV_MAP:
       validate_map_box(placement, widget)
-    dimensions = placement_size(key, widget, placement)
+    dimensions = placement_size(key, widget, placement, value)
     if value['version'] < 4 and key in SPEED_LAYOUT_V7['large']:
-      dimensions = SPEED_LAYOUT_V7['large'][key][:2]
+      v7 = SPEED_LAYOUT_V7['large'][key][:2]
+      dimensions = (min(v7[0], dimensions[0]), v7[1]) if key == 'cruise_limits' else v7
     elif value['version'] < 5 and key == 'cruise_limits':
       dimensions = (widget['width'], 132)
     elif value['version'] < 6 and key == 'cruise_limits':
@@ -344,15 +390,14 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
     old_gauge = key == CEM_GAUGE_WIDGET and value['version'] < 3 and key in value['widgets']
     if old_gauge:
       dimensions = CEM_GAUGE_FRAME
-    if _legacy_geometry and key in ('cruise_limits', 'speed_limit_actions'):
-      historic = {'cruise_limits': ((176, 483), (280, 412)), 'speed_limit_actions': ((176, 58), (280, 96))}
+    if _legacy_geometry and key == 'cruise_limits':
       # Both shapes were published as v1; validate the whole footprint before migrating.
-      dimensions = next((pair for pair in historic[key] if all(
+      dimensions = next((pair for pair in ((176, 483), (280, 412)) if all(
         type(placement[axis]) in (int, float) and math.isfinite(placement[axis]) and
         bounds[axis] <= placement[axis] <= bounds[axis] + bounds[extent] - dimension
         for (axis, extent), dimension in zip((('x', 'width'), ('y', 'height')), pair, strict=True))), dimensions)
-    if key == NOW_PLAYING_WIDGET:
-      # A larger card size may overhang a saved spot; pull it back in.
+    if key in (NOW_PLAYING_WIDGET, SIGNAL_WIDGET, JETLINK_WIDGET, UNIDEN_WIDGET):
+      # A larger scale or card size may overhang a saved spot; pull it back in.
       for (axis, extent), dimension in zip((('x', 'width'), ('y', 'height')), dimensions, strict=True):
         if type(placement[axis]) in (int, float) and math.isfinite(placement[axis]):
           placement[axis] = min(placement[axis], bounds[axis] + bounds[extent] - dimension)
@@ -365,24 +410,11 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
       placement.update(x=placement['x'] + CEM_GAUGE_INSET[0], y=placement['y'] + CEM_GAUGE_INSET[1])
   if not _legacy_geometry:
     if value['version'] < 4:
-      card, actions = result['widgets']['cruise_limits'], result['widgets']['speed_limit_actions']
-      gap = actions['y'] - card['y']
-      migrate_speed_layout(result['widgets'], 'large', bounds, gap if gap in (232, 492) else 232, widgets=metadata['widgets'])
+      migrate_speed_layout(result['widgets'], 'large', bounds, widgets=metadata['widgets'])
     if value['version'] < 5:
-      migrate_large_sign_layout(result['widgets'], bounds, widgets=metadata['widgets'])
-    actions = result['widgets']['speed_limit_actions']
-    if (actions['x'], actions['y']) == (100, 296):
-      actions.update(x=metadata['widgets']['speed_limit_actions']['default']['x'], y=metadata['widgets']['speed_limit_actions']['default']['y'])
+      migrate_large_sign_layout(result['widgets'], bounds)
     result['version'] = 7
-  if value['version'] == 5 and result.get('speedSources') is True:
-    card, actions = result['widgets']['cruise_limits'], result['widgets']['speed_limit_actions']
-    old_gap = 284 + (8 if result.get('speedSourcesCard') is True else 0)
-    if actions['x'] == card['x'] + 24 and actions['y'] == card['y'] + old_gap:
-      actions['y'] = card['y'] + 192
-  if value['version'] < 7:
-    migrate_attached_actions_gap(result['widgets'], bounds)
   migrate_confirmation_layout(result['widgets'], 'large', metadata['widgets'], bounds, extra_height=sources_extent(result))
-  place_attached_slc_actions(result['widgets'], bounds, sources_extent(result))
   if len(json.dumps(result, separators=(',', ':'), allow_nan=False).encode()) > MAX_BYTES:
     raise ValueError('Projection layout too large')
   return result
@@ -442,7 +474,7 @@ def _salvage_layout(value, viewport):
     merged = {**defaults[key], **{field: placement[field] for field in placement if field in defaults[key]}}
     clamped = dict(merged)
     try:
-      bounds, size = metadata['bounds'], placement_size(key, metadata['widgets'][key], merged)
+      bounds, size = metadata['bounds'], placement_size(key, metadata['widgets'][key], merged, result)
       for (axis, extent), dimension in zip((('x', 'width'), ('y', 'height')), size, strict=True):
         clamped[axis] = max(bounds[axis], min(clamped[axis], bounds[axis] + bounds[extent] - dimension))
     except (KeyError, TypeError, ValueError):
@@ -484,14 +516,7 @@ def projection_customization(document, base_customization):
   for key, placement in document['widgets'].items():
     dx, dy = shifts.get(key, (0, 0))
     result['layouts']['large'][key] = {**placement, 'x': placement['x'] - dx, 'y': placement['y'] - dy}
-  from openpilot.starpilot.ui.onroad_customization import rgba
-  # Card opacity is a color, not a placement: fold it into the fill and keep the native placement shape.
-  opacity = result['layouts']['large'].get('cruise_limits', {}).pop('opacity', 100)
-  if opacity != 100:
-    red, green, blue, alpha = rgba(result, 'cardFill', 'large', 'cruise_limits')
-    fill = f'#{red:02X}{green:02X}{blue:02X}{round(alpha * opacity / 100):02X}'
-    result['widgetColors']['large'].setdefault('cruise_limits', {})['cardFill'] = fill
-  for key in ('speedSources', 'speedSourcesCard', 'speedAlign'):
+  for key in ('speedSources', 'speedSourcesCard', 'speedAlign', 'showMaxSpeed', 'hideCurrentSpeed', 'mapNorthUp'):
     if key in document:
       result[key] = document[key]
   return result

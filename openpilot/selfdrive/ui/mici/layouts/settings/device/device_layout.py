@@ -15,10 +15,10 @@ from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import CabinCameraDi
 from openpilot.selfdrive.ui.mici.layouts.onboarding import TrainingGuide, TermsPage
 from openpilot.system.ui.lib.application import gui_app, MousePos
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.selfdrive.ui.ui_state import device, ui_state
+from openpilot.selfdrive.ui.ui_state import ProjectionPrimeState, device, ui_state, live_params
 from openpilot.starpilot.ui.slc_offset_feature import native_parked
 from openpilot.starpilot.ui.calibration_reset import calibration_reset
-from openpilot.system.ui.widgets.html_render import HtmlRenderer
+from openpilot.system.ui.widgets.html_render import ElementType, HtmlRenderer
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
 
 
@@ -40,20 +40,20 @@ class ReviewTrainingGuide(TrainingGuide):
   def hide_event(self):
     super().hide_event()
     device.set_override_interactive_timeout(None)
-    ui_state.params.put_bool("IsDriverViewEnabled", False)
+    live_params(ui_state.params).put_bool("IsDriverViewEnabled", False)
 
 
 class MiciFccModal(NavRawScrollPanel):
   def __init__(self, file_path: str | None = None, text: str | None = None):
     super().__init__()
-    self._content = HtmlRenderer(file_path=file_path, text=text)
+    self._content = HtmlRenderer(file_path=file_path, text=text, text_size={ElementType.P:26,ElementType.H3:30})
     self._fcc_logo = gui_app.texture("icons_mici/settings/device/fcc_logo.png", 76, 64)
 
   def _render(self, rect: rl.Rectangle):
-    content_height = self._content.get_total_height(int(rect.width))
+    content_height = self._content.get_total_height(int(rect.width)-32)
     content_height += self._fcc_logo.height + 20
 
-    scroll_content_rect = rl.Rectangle(rect.x, rect.y, rect.width, content_height)
+    scroll_content_rect = rl.Rectangle(rect.x+16, rect.y, rect.width-32, content_height)
     scroll_offset = round(self._scroll_panel.update(rect, scroll_content_rect.height))
 
     fcc_pos = rl.Vector2(rect.x + 20, rect.y + 20 + scroll_offset)
@@ -110,15 +110,19 @@ class PairBigButton(BigButton):
   def _update_state(self):
     super()._update_state()
 
-    self._show_commacare = (ui_state.prime_state.is_paired() and ui_state.prime_state.is_prime()
-                            and ui_state.prime_state.has_commacare())
-    if ui_state.prime_state.is_paired():
-      self.set_icon(self._provider_icons.get(ui_state.prime_state.get_pairing_provider(), self._comma_icon))
+    prime_state = ui_state.prime_state
+    if isinstance(prime_state, ProjectionPrimeState):
+      self._show_commacare = False
+      return
+    self._show_commacare = (prime_state.is_paired() and prime_state.is_prime()
+                            and prime_state.has_commacare())
+    if prime_state.is_paired():
+      self.set_icon(self._provider_icons.get(prime_state.get_pairing_provider(), self._comma_icon))
       self.set_text("paired")
-      if ui_state.prime_state.is_prime():
-        self.set_value("prime" if ui_state.prime_state.is_full_prime() else "prime lite")
+      if prime_state.is_prime():
+        self.set_value("prime" if prime_state.is_full_prime() else "prime lite")
       else:
-        self.set_value("claim prime trial" if ui_state.prime_state.can_claim_prime_trial() else "upgrade to prime")
+        self.set_value("claim prime trial" if prime_state.can_claim_prime_trial() else "upgrade to prime")
     else:
       self.set_icon(self._comma_icon)
       self.set_text("pair to connect")
@@ -145,7 +149,10 @@ class PairBigButton(BigButton):
     gui_app.push_widget(dlg)
 
 
-class DeviceLayoutMici(NavScroller):
+from openpilot.starpilot.ui.umbra.menu_deck import PagedActions
+
+
+class DeviceLayoutMici(PagedActions):
   def __init__(self):
     super().__init__()
 
@@ -154,15 +161,17 @@ class DeviceLayoutMici(NavScroller):
     self._pending_pairing_grow_animation = False
 
     def power_off_callback():
-      ui_state.params.put_bool("DoShutdown", True, block=True)
+      live_params(ui_state.params).put_bool("DoShutdown", True, block=True)
 
     def reboot_callback():
-      ui_state.params.put_bool("DoReboot", True, block=True)
+      live_params(ui_state.params).put_bool("DoReboot", True, block=True)
 
     reset_calibration_btn = EngagedConfirmationButton("reset calibration", "reset", gui_app.texture("icons_mici/settings/device/lkas.png", 122, 64),
                                                       self._reset_calibration,
                                                       description="Mount the device within 4° left or right and 5° up or 9° down. openpilot calibrates " +
                                                                   "continuously; resetting is rarely needed. Resetting clears learned calibration.")
+    reset_calibration_btn.disabled_reason = lambda: ("Disengage to reset calibration." if ui_state.engaged else
+        "Wait for the current reset or drive transition to finish.")
     reset_calibration_btn.set_enabled(lambda: not ui_state.engaged and not calibration_reset.pending
                                              and not ui_state.params.get_bool("OnroadCycleRequested"))
 
@@ -179,22 +188,26 @@ class DeviceLayoutMici(NavScroller):
     cabin_cam_btn = BigButton("driver\ncamera preview", "", gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64),
                               description="Preview the cabin camera to check driver monitoring visibility. The vehicle must be off.")
     cabin_cam_btn.set_click_callback(lambda: gui_app.push_widget(CabinCameraDialog()))
+    cabin_cam_btn.disabled_reason = "Turn off the car and wait for Offroad to change this setting."
     cabin_cam_btn.set_enabled(lambda: ui_state.is_offroad())
 
     reset_dm_btn = EngagedConfirmationButton("reset driver\nmonitoring", "reset driver monitoring",
                                              gui_app.texture("icons_mici/settings/device/cameras.png", 64, 64),
                                              self._reset_driver_monitoring,
                                              description="Clear saved wheel-side detection. Automatic detection restarts next drive.")
+    reset_dm_btn.disabled_reason = "Close the driver camera and wait for Offroad to reset driver monitoring."
     reset_dm_btn.set_enabled(self._can_reset_driver_monitoring)
 
     review_training_guide_btn = BigButton("review\ntraining guide", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
-    review_training_guide_btn.set_click_callback(lambda: gui_app.push_widget(ReviewTrainingGuide(completed_callback=lambda: gui_app.pop_widgets_to(self))))
+    review_training_guide_btn.set_click_callback(lambda: gui_app.push_widget(
+      ReviewTrainingGuide(completed_callback=lambda: gui_app.pop_widgets_to(self, self._update_toggles))))
+    review_training_guide_btn.disabled_reason = "Turn off the car and wait for Offroad to change this setting."
     review_training_guide_btn.set_enabled(lambda: ui_state.is_offroad())
 
     terms_btn = BigButton("terms &\nconditions", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
     terms_btn.set_click_callback(lambda: gui_app.push_widget(ReviewTermsPage()))
 
-    self._scroller.add_widgets([
+    controls = [
       DeviceInfoLayoutMici(),
       self._pairing_button,
       review_training_guide_btn,
@@ -205,7 +218,15 @@ class DeviceLayoutMici(NavScroller):
       reset_calibration_btn,
       reboot_btn,
       self._power_off_btn,
-    ])
+    ]
+    if hasattr(self,"show_item"):
+      reboot_btn.deck_title="Restart"
+      self._power_off_btn.deck_title="Power off"
+      controls.remove(cabin_cam_btn)
+      controls.remove(self._pairing_button)
+      controls.insert(0,cabin_cam_btn)
+      controls.append(self._pairing_button)
+    self._scroller.add_widgets(controls)
 
   def _can_reset_driver_monitoring(self) -> bool:
     return native_parked(ui_state) and not ui_state.params.get_bool("IsDriverViewEnabled")
@@ -217,17 +238,16 @@ class DeviceLayoutMici(NavScroller):
   def _reset_driver_monitoring(self) -> None:
     if not self._can_reset_driver_monitoring():
       return
-    ui_state.params.remove("IsRhdDetected")
-    ui_state.params.put_bool("OnroadCycleRequested", True, block=True)
+    live_params(ui_state.params).remove("IsRhdDetected")
+    live_params(ui_state.params).put_bool("OnroadCycleRequested", True, block=True)
 
   def _update_state(self):
     super()._update_state()
     if error := calibration_reset.take_error():
       gui_app.push_widget(BigDialog("", error))
     if self._pending_pairing_grow_animation:
-      btn_right = self._pairing_button.rect.x + self._pairing_button.rect.width
-      visible_right = self._rect.x + self._rect.width
-      if btn_right < visible_right + 50:
+      offset=self._pairing_offset()
+      if abs(offset) < 50:
         self._pending_pairing_grow_animation = False
         self._pairing_button.trigger_grow_animation()
 
@@ -241,9 +261,18 @@ class DeviceLayoutMici(NavScroller):
     self.set_shown_callback(None)
     self._pending_pairing_grow_animation = False
 
+  def _pairing_offset(self):
+    button=self._pairing_button.rect
+    if self._scroller._horizontal:
+      return (button.x + button.width / 2) - (self._rect.x + self._rect.width / 2)
+    return (button.y + button.height / 2) - (self._rect.y + self._rect.height / 2)
+
   def scroll_to_pairing(self):
+    if hasattr(self,"show_item"):
+      self.show_item(self._pairing_button)
+      return
     self._scroller._layout()
-    offset = (self._pairing_button.rect.x + self._pairing_button.rect.width / 2) - (self._rect.x + self._rect.width / 2)
+    offset = self._pairing_offset()
     self._scroller.scroll_to(offset, smooth=True, block_interrupt=True, block_widget_interaction=True)
     self._pending_pairing_grow_animation = True
 

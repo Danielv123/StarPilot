@@ -12,6 +12,7 @@ from opendbc.car.hyundai.ecu_startup import Outcome, stock_copy
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ioniq6_handoff import TimestampedCanPacket
 from opendbc.car.hyundai.generic_hda2_startup import GenericHDA2Startup, qualified
+from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
 from opendbc.car.hyundai.tests.test_generic_hda2_startup import FUEL_CASES
 from opendbc.car.hyundai.values import CAR
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -61,7 +62,7 @@ class Keeper:
     self.running = False
 
 
-def physical_frames(ci, tick):
+def physical_frames(ci, tick, *, parked=False):
   frames = []
   for parser in ci.can_parsers.values():
     packer = CANPacker(parser.dbc.name)
@@ -76,12 +77,12 @@ def physical_frames(ci, tick):
       if "COUNTER" in message.sigs:
         values["COUNTER"] = tick // period % (1 << message.sigs["COUNTER"].size)
       if name == ci.CS.gear_msg_canfd:
-        values["GEAR"] = next(code for code, label in ci.CS.shifter_values.items() if label == "D")
+        values["GEAR"] = next(code for code, label in ci.CS.shifter_values.items() if label == ("P" if parked else "D"))
       if name == "DOORS_SEATBELTS":
         values["DRIVER_SEATBELT"] = 1
       if name == "TCS":
         values.update(ACCEnable=0, ACC_REQ=0, DriverBraking=0)
-      if name == "WHEEL_SPEEDS":
+      if name == "WHEEL_SPEEDS" and not parked:
         values.update(dict.fromkeys(("WHL_SpdFLVal", "WHL_SpdFRVal", "WHL_SpdRLVal", "WHL_SpdRRVal"), 36))
       frames.append(packer.make_can_msg(name, parser.bus, values))
   return frames
@@ -183,7 +184,7 @@ def actual_card_lifecycle(identity, hybrid, alternate, gear, mode, aol):
       assert {key: saved.get(key) for key in keys} == settings and not saved.get_bool("ControlsReady")
       if mode == "rejected" and aol:
         expected.safetyConfigs[0].safetyParam |= 0x800
-      elif mode == "sent" and aol and identity == CAR.KIA_SPORTAGE_5TH_GEN:
+      elif mode == "sent" and aol and identity not in (CAR.KIA_CARNIVAL_2025, CAR.KIA_CARNIVAL_HEV_4TH_GEN):
         expected.safetyConfigs[0].safetyParam |= 0x800
         expected.alternativeExperience = 32
       assert card.CP.to_dict() == expected.to_dict()
@@ -195,6 +196,11 @@ def actual_card_lifecycle(identity, hybrid, alternate, gear, mode, aol):
         assert commands == [b"\x10\x03", b"\x28\x83\x01"] and owner.keeper.running
         assert owner.outcome is Outcome.SENT_UNCONFIRMED and not owner.restored
       cp = card.CP
+      if aol and (mode == "rejected" or cp.alternativeExperience == 32):
+        features = FeatureSettingsOwner(saved, lambda _: True, vehicle_fingerprint=lambda: str(cp.carFingerprint), vehicle_params=lambda: cp)
+        page = features.snapshot('wheel', parked=True, system_long=True, lateral_context=True, metric=False)
+        row = next(row for row in page.rows if row.key == 'wheel:LKASButtonControl')
+        assert 'Toggle AOL' in row.choices
       config = cp.safetyConfigs[0]
       native.set_alternative_experience(cp.alternativeExperience)
       assert native.set_safety_hooks(int(config.safetyModel.raw), int(config.safetyParam)) == 0

@@ -9,7 +9,7 @@ from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common import qrcode
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import CabinCameraView
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import ui_state, live_params
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets.nav_widget import NavWidget
 
@@ -70,13 +70,13 @@ class QRScannerDialog(NavWidget):
 
   def show_event(self):
     super().show_event()
-    ui_state.params.put_bool("DisableDriverCameraIR", True)
-    ui_state.params.put_bool("IsDriverViewEnabled", True)
+    live_params(ui_state.params).put_bool("DisableDriverCameraIR", True)
+    live_params(ui_state.params).put_bool("IsDriverViewEnabled", True)
 
   def hide_event(self):
     super().hide_event()
-    ui_state.params.put_bool("IsDriverViewEnabled", False)
-    ui_state.params.put_bool("DisableDriverCameraIR", False)
+    live_params(ui_state.params).put_bool("IsDriverViewEnabled", False)
+    live_params(ui_state.params).put_bool("DisableDriverCameraIR", False)
 
   def __del__(self):
     self._camera_view.close()
@@ -178,9 +178,14 @@ class EsimProfileButton(BigButton):
 
     self._delete_btn = ProfileActionButton(self._on_delete, delete=True)
     self._rename_btn = ProfileActionButton(self._on_rename) if not profile.is_comma else None
+    self._delete_btn.disabled_reason = lambda: ("Wait for the cellular operation to finish." if self._cellular_manager.busy else
+        "This eSIM action is locked. Check your cellular plan.")
     self._delete_btn.set_enabled(lambda: not self._locked and not self._cellular_manager.busy and self._show_delete_btn)
     if self._rename_btn:
+      self._rename_btn.disabled_reason = lambda: ("Wait for the cellular operation to finish." if self._cellular_manager.busy else
+          "This eSIM action is locked. Check your cellular plan.")
       self._rename_btn.set_enabled(lambda: not self._locked and not self._cellular_manager.busy)
+    self.disabled_reason = lambda: "This eSIM is already active." if self._profile.enabled else "Wait for cellular service and check eSIM availability."
     self.set_enabled(lambda: not self._profile.enabled and self._profiles_enabled() and not self._cellular_manager.busy)
     self.update_profile(profile)
 
@@ -374,6 +379,8 @@ class EsimUI(NavScroller):
   def _update_state(self):
     super()._update_state()
 
+    self._add_profile_btn.disabled_reason = lambda: ("Wait for the cellular operation to finish." if self._cellular_manager.busy else
+        "This eSIM action is locked. Check your cellular plan.")
     self._add_profile_btn.set_enabled(not self._cellular_manager.busy and self._profiles_enabled())
     active = self._cellular_manager.active_profile
     self._move_profile_to_front(active.iccid if active else None)

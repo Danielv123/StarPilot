@@ -4,7 +4,7 @@ from unittest.mock import patch
 import pytest
 
 from openpilot.starpilot.longitudinal.lead_takeoff import Frame, Lead, LeadTakeoff, project
-from openpilot.starpilot.longitudinal.force_stop import StopPlan
+from openpilot.starpilot.longitudinal.enhanced_stop import StopPlan
 
 NOW = 100_000_000_000
 DRIVE = NOW - 10_000_000_000
@@ -144,12 +144,12 @@ def test_force_stops_off_still_exposes_current_red_light_and_never_owns_control(
   from openpilot.common.params import Params
   from opendbc.car.honda.interface import CarInterface
   from opendbc.car.honda.values import CAR
-  from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+  from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime
   from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import Frame as StopFrame, DRIVE as STOP_DRIVE
   params = Params(str(tmp_path))
   params.put_bool('ForceStops', False, block=True)
   cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
-  owner = ForceStopRuntime(params)
+  owner = EnhancedStopRuntime(params)
   for tick in range(40):
     sm = StopFrame(tick)
     plan = owner.sample(sm, cp, now_ns=sm.stamp+1_000_000, now_boot_ns=sm.stamp+2_001_000_000,
@@ -159,7 +159,7 @@ def test_force_stops_off_still_exposes_current_red_light_and_never_owns_control(
   assert not owner.policy.forcing
   from pathlib import Path
   assert Path(params.get_param_path('ForceStops')).read_bytes() == b'0'
-  owner = ForceStopRuntime(params)
+  owner = EnhancedStopRuntime(params)
   with patch.object(owner.light, 'step') as detect:
     for tick in range(2):
       sm = StopFrame(tick)
@@ -201,13 +201,13 @@ def test_takeoff_light_carrier_rejects_corrupt_stop_preferences(tmp_path):
   from openpilot.common.params import Params
   from opendbc.car.honda.interface import CarInterface
   from opendbc.car.honda.values import CAR
-  from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+  from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime
   from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import Frame as StopFrame, DRIVE as STOP_DRIVE
   params = Params(str(tmp_path))
   path = Path(params.get_param_path('ConditionalModeConfig'))
   path.write_bytes(b'{')
   cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
-  owner = ForceStopRuntime(params)
+  owner = EnhancedStopRuntime(params)
   for tick in range(40):
     sm = StopFrame(tick)
     assert owner.sample(sm, cp, now_ns=sm.stamp+1_000_000, now_boot_ns=sm.stamp+2_001_000_000,
@@ -219,7 +219,7 @@ def test_takeoff_light_carrier_rejects_corrupt_stop_preferences(tmp_path):
   (True, -0.0008, 0., False), (True, .044, .044, False), (True, .06, .06, None),
   (True, -0.0008, .02, None), (True, -.02, 0., None), (False, 0., 0., None)])
 def test_takeoff_metadata_accepts_recorded_standstill_speed_noise(standstill, speed, raw, expected):
-  from openpilot.starpilot.longitudinal.force_stop_runtime import standstill_takeoff_light
+  from openpilot.starpilot.longitudinal.enhanced_stop_runtime import standstill_takeoff_light
   xs = [70. * index / 32 for index in range(33)]
   xs[1:3] = [0.0005, 0.0002]
   model = NS(position=NS(x=xs), action=NS(shouldStop=False))
@@ -231,12 +231,12 @@ def test_actual_takeoff_metadata_uses_fresh_prefix_without_force_stop_authority(
   from openpilot.common.params import Params
   from opendbc.car.honda.interface import CarInterface
   from opendbc.car.honda.values import CAR
-  from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+  from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime
   from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import Frame as StopFrame, DRIVE as STOP_DRIVE
   params = Params(str(tmp_path))
   params.put_bool('ForceStops', False, block=True)
   cp = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
-  owner = ForceStopRuntime(params)
+  owner = EnhancedStopRuntime(params)
   for tick in range(3):
     sm = StopFrame(tick, horizon=horizon, stopped=True)
     xs = list(sm['modelV2'].position.x)
@@ -250,3 +250,160 @@ def test_actual_takeoff_metadata_uses_fresh_prefix_without_force_stop_authority(
   sm.valid['modelV2'] = False
   assert owner.sample(sm, cp, now_ns=sm.stamp+1_000_000, now_boot_ns=sm.stamp+2_001_000_000,
                       drive_id=STOP_DRIVE, follow_seconds=1.45, traffic_mode=False, takeoff_enabled=True) == StopPlan()
+
+
+@pytest.mark.parametrize('cap', [1.2, 2., 3.5, 4.])
+def test_highlander_departure_preserves_floor_without_maximum_pulse(cap):
+  lead = replace(frame().leads[0], distance=5., speed=1., acceleration=.5)
+  policy = LeadTakeoff()
+  for tick in range(20):
+    result = policy.step(True, frame(tick, leads=(lead,), acceleration_max=cap,
+                                    maximum_breakaway=False), .2, False)
+    assert result == (.35 if tick >= 7 else .25, False)
+
+
+def test_highlander_departure_preserves_native_target_user_cap_and_safety():
+  lead = replace(frame().leads[0], distance=5., speed=1., acceleration=.5)
+  f = frame(leads=(lead,), acceleration_max=3.5, maximum_breakaway=False)
+  assert LeadTakeoff().step(True, f, .8, False) == (.8, False)
+  assert LeadTakeoff().step(True, replace(f, acceleration_max=.15), 0., False) == (.15, False)
+  for changes in ({"blocked": True}, {"mpc_accel": -.1}, {"eligible": False},
+                  {"model_ns": NOW-150_000_001}):
+    assert LeadTakeoff().step(True, replace(f, **changes), -.2, True) == (-.2, True)
+  assert LeadTakeoff().step(False, f, .2, True) == (.2, True)
+
+
+@pytest.mark.parametrize('fingerprint,maximum', [
+  ('TOYOTA_HIGHLANDER_TSS2', False), ('TOYOTA_HIGHLANDER', True),
+  ('TOYOTA_COROLLA_TSS2', True), ('HYUNDAI_IONIQ_6', True),
+  ('HYUNDAI_KONA_EV', True), ('HONDA_CIVIC', True),
+])
+@pytest.mark.parametrize('hybrid', [False, True])
+def test_maximum_breakaway_exception_is_exact_highlander_tss2(fingerprint, maximum, hybrid):
+  from opendbc.car.toyota.values import ToyotaFlags
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame as NativeFrame
+  if hybrid:
+    maximum = True
+  sm = NativeFrame()
+  sm.recv_time = dict.fromkeys(sm, (NOW-5_000_000)/1e9)
+  sm['carState'].vEgo, sm['carState'].standstill = 0., True
+  cp = NS(carFingerprint=fingerprint, flags=ToyotaFlags.HYBRID if hybrid else 1048,
+          openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, notCar=False)
+  observed = project(sm, cp, stop_plan=StopPlan(model_ns=NOW-5_000_000, takeoff_light_observed=True),
+                     now_ns=NOW, drive_id=DRIVE, acceleration_max=3.5, mpc_accel=0., follow_seconds=1.45)
+  assert observed is not None and observed.maximum_breakaway is maximum
+  lead = replace(frame().leads[0], distance=5., speed=1., acceleration=.5)
+  selected = replace(frame(leads=(lead,), acceleration_max=3.5), maximum_breakaway=observed.maximum_breakaway)
+  assert LeadTakeoff().step(True, selected, .2, False) == (3.5 if maximum else .25, False)
+
+
+def test_every_other_registered_platform_retains_maximum_breakaway():
+  from opendbc.car.values import PLATFORMS
+  for fingerprint in PLATFORMS:
+    for hybrid in (False, True):
+      expected = fingerprint != 'TOYOTA_HIGHLANDER_TSS2' or hybrid
+      test_maximum_breakaway_exception_is_exact_highlander_tss2(fingerprint, expected, hybrid)
+
+
+@pytest.mark.parametrize('cap', [None, .2, 1.2, 2.])
+def test_gas_highlander_actual_factory_planner_keeps_confirmed_departure_floor(cap, monkeypatch):
+  from opendbc.car.toyota.interface import CarInterface
+  from opendbc.car.toyota.values import CAR
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+  from openpilot.starpilot.longitudinal.profile_runtime import SelectedProfileTuning
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame as NativeFrame
+  cp = CarInterface.get_non_essential_params(CAR.TOYOTA_HIGHLANDER_TSS2)
+  assert cp.openpilotLongitudinalControl and cp.flags == 1048
+  owner = LongitudinalPlanner(cp)
+  calls = []
+  step = owner.lead_takeoff.step
+  def record_step(enabled, projected, target, should_stop):
+    result = step(enabled, projected, target, should_stop)
+    calls.append((projected, target, result))
+    return result
+  monkeypatch.setattr(owner.lead_takeoff, "step", record_step)
+  for tick in range(12):
+    now = NOW + tick * 50_000_000
+    sm = NativeFrame()
+    sm.logMonoTime = dict.fromkeys(sm, now-5_000_000)
+    sm.recv_time = dict.fromkeys(sm, (now-5_000_000)/1e9)
+    sm['carState'].vEgo, sm['carState'].standstill = 0., True
+    sm['selfdriveState'].experimentalMode = False
+    sm['modelV2'].action.shouldStop = True
+    sm['modelV2'].action.desiredAcceleration = .2
+    lead = sm['radarState'].leadOne
+    lead.present, lead.radar, lead.radarTrackId = True, True, 7
+    lead.modelProb, lead.dRel, lead.vLead, lead.vLeadK, lead.vRel, lead.aLeadK, lead.yRel = .99, 7., 1., 1., 1., .3, 0.
+    def stop(follow, source=sm):
+      return StopPlan(model_ns=source.logMonoTime['modelV2'], takeoff_light_observed=True)
+    owner.update(sm, faster_lead_takeoff=True, now_ns=now, takeoff_drive_id=DRIVE, force_stop_provider=stop,
+                 selected_profiles=SelectedProfileTuning(acceleration_max=cap) if cap is not None else None)
+  assert not owner.output_should_stop
+  projected, native_target, result = calls[-1]
+  assert projected is not None
+  assert result == (max(native_target, min(.35, projected.acceleration_max)), False)
+  assert owner.output_a_target == pytest.approx(result[0])
+  if cap is not None:
+    assert owner.output_a_target <= cap + 1e-6
+
+
+def _departure(standstill=True, present=True, radar=True, d=5.4, y=0., v=.4, a=.3, stop=False, model_accel=.2):
+  lead = NS(present=present, radar=radar, dRel=d, yRel=y, vLead=v, aLeadK=a)
+  model = NS(action=NS(shouldStop=stop, desiredAcceleration=model_accel))
+  return lead, model, NS(standstill=standstill)
+
+
+@pytest.mark.parametrize('changes,expected', [
+  ({}, True), ({'standstill': False}, False), ({'present': False}, False), ({'radar': False}, False),
+  ({'d': 12.5}, False), ({'y': 1.2}, False), ({'v': .2}, False), ({'a': .1}, False), ({'stop': True}, False),
+  ({'model_accel': .05}, False), ({'v': float('nan')}, False)])
+def test_corolla_lead_departure_requires_a_moving_radar_lead_and_go_plan(changes, expected):
+  from openpilot.starpilot.longitudinal.enhanced_stop_runtime import lead_departing
+  assert lead_departing(*_departure(**changes)) is expected
+
+
+def _released(tolerant):
+  policy = LeadTakeoff()
+  for tick in range(8):
+    result = policy.step(True, frame(tick, track_swap_tolerant=tolerant), 0., True)
+  assert result == (.35, False)
+  return policy
+
+
+def test_radar_track_swap_on_the_same_car_keeps_the_departure():
+  swapped = replace(frame().leads[0], track_id=9, distance=4.7, speed=.5)
+  policy = _released(True)
+  assert policy.step(True, frame(8, leads=(swapped,), track_swap_tolerant=True), 0., True)[1] is False
+  back = replace(swapped, track_id=7, distance=4.6)
+  assert policy.step(True, frame(9, leads=(back,), track_swap_tolerant=True), 0., True)[1] is False
+
+
+def test_track_swap_still_resets_without_the_flag_or_for_a_different_object():
+  swapped = replace(frame().leads[0], track_id=9, distance=4.7, speed=.5)
+  assert _released(False).step(True, frame(8, leads=(swapped,)), 0., True) == (0., True)
+  farther = replace(frame().leads[0], track_id=9, distance=4.5 + 1.1 - .4)
+  faster = replace(frame().leads[0], track_id=9, speed=.4 + .7, acceleration=0.)
+  vision = replace(frame().leads[0], track_id=-1, radar=False)
+  for lead in (replace(farther, distance=5.2, speed=.2), faster, vision):
+    policy = _released(True)
+    policy.step(True, frame(8, leads=(lead,), track_swap_tolerant=True), 0., True)
+    assert policy.hold_floor is None or policy.confident_since in (None, frame(8).now_ns)
+
+
+@pytest.mark.parametrize('fingerprint,tolerant', [('TOYOTA_COROLLA_TSS2', True), ('TOYOTA_CAMRY_TSS2', False), ('HYUNDAI_IONIQ_6', False),
+                                                  ('wrong_safety_param', False)])
+def test_only_corolla_projects_track_swap_tolerance(fingerprint, tolerant):
+  from opendbc.car.hyundai.interface import CarInterface as Hyundai
+  from opendbc.car.toyota.interface import CarInterface as Toyota
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame as NativeFrame
+  sm = NativeFrame()
+  sm.recv_time = dict.fromkeys(sm, (NOW-5_000_000)/1e9)
+  if fingerprint == 'wrong_safety_param':
+    cp = Toyota.get_non_essential_params('TOYOTA_COROLLA_TSS2')
+    cp.safetyConfigs[0].safetyParam = 585
+  else:
+    cp = (Toyota if fingerprint.startswith('TOYOTA') else Hyundai).get_non_essential_params(fingerprint)
+  cp.openpilotLongitudinalControl = True
+  observed = project(sm, cp, stop_plan=StopPlan(model_ns=NOW-5_000_000, takeoff_light_observed=True),
+                     now_ns=NOW, drive_id=DRIVE, acceleration_max=3.5, mpc_accel=0., follow_seconds=1.45)
+  assert observed is not None and observed.track_swap_tolerant is tolerant

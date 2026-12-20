@@ -19,7 +19,7 @@ class SystemMonitorStorageTest(unittest.TestCase):
     (self.root / 'meminfo').write_text('MemTotal: 4096000 kB\nMemAvailable: 1024000 kB\n')
     (self.root / 'uptime').write_text('300 0\n')
     self.recordings = Path('/data/media/0/realdata')
-    self.devices = {Path('/data'): 1, self.recordings: 2}
+    self.devices = {Path('/data'): 1, Path('/data/media'): 1, self.recordings: 2}
     self.sizes = {Path('/data'): (21, 30, 7.6), self.recordings: (598, 916, 273)}
     self.calls = []
 
@@ -32,6 +32,14 @@ class SystemMonitorStorageTest(unittest.TestCase):
     options = {'recording_storage': self.recordings, 'device_type': 'tici', 'disk_usage': self.usage,
                'stat': lambda path: SimpleNamespace(st_dev=self.devices[path])}
     return SystemMonitor(self.root, **(options | kwargs))
+
+  def test_summary_keeps_system_metrics_without_enumerating_processes(self):
+    with patch.object(Path, 'iterdir', side_effect=AssertionError('Unexpected process scan')):
+      summary = self.monitor(include_processes=False).sample()
+    self.assertEqual(summary['processes'], [])
+    self.assertEqual(summary['processCount'], 0)
+    self.assertEqual(summary['memory']['percent'], 75)
+    self.assertIsNotNone(summary['recordingStorage'])
 
   def test_c3_added_drive_and_reserved_space(self):
     sample = self.monitor().sample()

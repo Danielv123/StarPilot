@@ -7,25 +7,27 @@ import math
 import json
 
 from openpilot.starpilot.lateral.controller_selection import (
-  DOCUMENT_KEY, LEARNED_VEHICLES, LEARNING_OFF_KEY, MAX_DOCUMENT_BYTES, ControllerMode, policy_for, replace_mode, selection_from_bytes,
+  DOCUMENT_KEY, LEARNED_VEHICLES, LEARNING_OFF_KEY, MAX_DOCUMENT_BYTES, ControllerMode, policy_for, replace_mode, selection_from_bytes, torque_choice_cp,
 )
 from openpilot.starpilot.lateral.learning_preferences import (
-  KEY as LEARNING_PREFERENCES_KEY, MAX_BYTES as LEARNING_PREFERENCES_LIMIT, read_preference, replace_preference,
+  KEY as LEARNING_PREFERENCES_KEY, MAX_BYTES as LEARNING_PREFERENCES_LIMIT, automatic_learning_supported, read_preference, replace_preference,
 )
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.lateral.lane_change_preferences import (
   KEY as LANE_CHANGE_KEY, MAX_BYTES as LANE_CHANGE_LIMIT, LaneChangePolicy, decode as decode_lane_change, to_value,
 )
-from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest
+from openpilot.starpilot.ui.feature_settings_state import SettingLevel, FeatureRow, FeatureSettingsRequest
 
 
 CHOICES = ('Stock Controller', 'StarPilot Controller')
 LEARNED_CHOICE = 'Learned Controller'
-MODES = dict(zip(CHOICES, (ControllerMode.STANDARD, ControllerMode.STARPILOT), strict=True))
-MODES[LEARNED_CHOICE] = ControllerMode.STARPILOT
 LEARNED_GUIDANCE = (" Learned Controller steers with a torque law trained on this vehicle's recorded drives; " +
                     "the 20-inch Ioniq 5 tune steers at low speed and takes over if the learned controller fails.")
+TORQUE_CHOICE = 'Torque Controller'
+MODES = dict(zip(CHOICES, (ControllerMode.STANDARD, ControllerMode.STARPILOT), strict=True))
+MODES[TORQUE_CHOICE] = ControllerMode.STANDARD
+MODES[LEARNED_CHOICE] = ControllerMode.STARPILOT
 TUNING_GUIDANCE = ("StarPilot's torque controller can provide higher low-speed steering accuracy, but may require additional tuning. " +
                    "Join the StarPilot Discord and open a tuning request: https://firestar.link/discord")
 SETUP_ACTION = 'torque_prepare_firestar'
@@ -73,23 +75,25 @@ class ControllerFeature:
     if CP is None or CP.notCar:
       return None
     try:
-      policy = policy_for(CP)
+      prepared = torque_choice_cp(CP)
+      policy = policy_for(prepared) if prepared is not None else None
       if policy is None:
         return None
-      tune = CP.lateralTuning.torque
+      tune = prepared.lateralTuning.torque
       firmware = tuple((str(fw.ecu), bytes(fw.fwVersion)) for fw in CP.carFw)
       return (str(CP.brand), str(CP.carFingerprint), policy, str(CP.steerControlType),
               str(CP.lateralTuning.which()), bool(CP.passive), bool(CP.dashcamOnly), bool(CP.notCar),
               int(CP.flags), int(CP.alternativeExperience), float(tune.latAccelFactor),
               float(tune.latAccelOffset), float(tune.friction), float(tune.steeringAngleDeadzoneDeg),
-              float(CP.steerActuatorDelay), float(CP.steerLimitTimer), str(CP.carVin), firmware)
+              float(CP.steerActuatorDelay), float(CP.steerLimitTimer), str(CP.carVin), firmware,
+              json.dumps(CP.lateralTuning.to_dict(), sort_keys=True, separators=(',', ':')))
     except (AttributeError, TypeError, ValueError, OverflowError):
       return None
 
   def learning_capability(self, CP=None) -> tuple | None:
     CP = self.vehicle_params() if CP is None else CP
     try:
-      if steering_controller(CP) != 'torque':
+      if steering_controller(CP) != 'torque' or not automatic_learning_supported(CP):
         return None
       tune = CP.lateralTuning.torque
       basis = (float(tune.latAccelFactor), float(tune.latAccelOffset), float(tune.friction),
@@ -129,7 +133,10 @@ class ControllerFeature:
     learning = ({LEARNING_PREFERENCES_KEY: replace_preference(sources[LEARNING_PREFERENCES_KEY], CP, False)}
                 if LEARNING_PREFERENCES_KEY in sources else {})
     return {**SETUP_DEFAULTS, **learning, LANE_CHANGE_KEY: json.dumps(to_value(lane), sort_keys=True, separators=(',', ':')).encode(),
-            DOCUMENT_KEY: replace_mode(sources[DOCUMENT_KEY], CP, ControllerMode.STARPILOT)}
+            DOCUMENT_KEY: replace_mode(sources[DOCUMENT_KEY], CP, ControllerMode.STARPILOT,
+                                       force_torque=steering_controller(CP) == 'pid' or
+                                         selection_from_bytes(CP, sources[DOCUMENT_KEY]).force_torque or
+                                         selection_from_bytes(CP, None).force_torque)}
 
   def setup_row(self) -> FeatureRow | None:
     CP = self.vehicle_params()
@@ -158,7 +165,7 @@ class ControllerFeature:
                               'Turn off to restore your previous tune.' if not conflict and (not active or complete) else
                               'Preparation was interrupted. Turn off to restore your previous tune.' if not conflict else
                               'Turn off to restore previous settings while keeping changes made after preparation.'),
-                      capability=capability, dependencies=tuple((key, raw) for key, raw in (sources or {}).items()))
+                      capability=capability, dependencies=tuple((key, raw) for key, raw in (sources or {}).items()), level=SettingLevel.ADVANCED)
 
   def apply_setup(self, request: FeatureSettingsRequest) -> bool:
     from openpilot.starpilot.ui.tuning_preparation import transition
@@ -188,10 +195,14 @@ class ControllerFeature:
     raw, readable = read_saved(self.params, DOCUMENT_KEY, MAX_DOCUMENT_BYTES)
     selected = selection_from_bytes(CP, raw) if readable else None
     valid = readable and selected is not None and selected.source != 'invalid'
-    choices = controller_choices(CP)
-    value = CHOICES[0] if valid and selected.mode == ControllerMode.STANDARD else \
-      LEARNED_CHOICE if valid and selected.learned and LEARNED_CHOICE in choices else \
-      CHOICES[1] if valid else 'Invalid saved controller choice'
+    default = selection_from_bytes(CP, None)
+    has_pid_choice = steering_controller(CP) == 'pid' or default.force_torque or valid and selected.force_torque
+    choices = (CHOICES[0], TORQUE_CHOICE, CHOICES[1]) if has_pid_choice else CHOICES
+    if LEARNED_CHOICE in controller_choices(CP):
+      choices = (*choices, LEARNED_CHOICE)
+    value = (TORQUE_CHOICE if selected.force_torque and selected.mode == ControllerMode.STANDARD else
+             CHOICES[0] if selected.mode == ControllerMode.STANDARD else
+             LEARNED_CHOICE if selected.learned and LEARNED_CHOICE in choices else CHOICES[1]) if valid else 'Invalid saved controller choice'
     learning, learning_readable = read_saved(self.params, LEARNING_OFF_KEY, 1)
     preference = read_preference(self.params, CP, legacy_snapshot=(learning, learning_readable))
     learning_valid = learning_readable and preference.valid
@@ -202,7 +213,8 @@ class ControllerFeature:
     return FeatureRow(DOCUMENT_KEY, 'Steering Controller', value, raw, choices if valid else (),
                       available=allowed, reason=reason, capability=capability,
                       dependencies=((LEARNING_OFF_KEY, learning), (LEARNING_PREFERENCES_KEY, preference.raw)),
-                      default_value=CHOICES[0] if selection_from_bytes(CP, None).mode == ControllerMode.STANDARD else CHOICES[1])
+                      default_value=TORQUE_CHOICE if default.force_torque else CHOICES[0] if default.mode == ControllerMode.STANDARD else CHOICES[1],
+                      level=SettingLevel.ADVANCED)
 
   def learning_row(self, CP=None) -> FeatureRow | None:
     CP = self.vehicle_params() if CP is None else CP
@@ -220,7 +232,7 @@ class ControllerFeature:
                       available=valid and self.authority('preferences'),
                       reason=reason if valid else 'Saved controller or learning preference is unreadable or invalid.',
                       capability=capability, dependencies=((DOCUMENT_KEY, controller), (LEARNING_OFF_KEY, legacy)),
-                      default_value="On")
+                      default_value="On", level=SettingLevel.ADVANCED)
 
   def apply_learning(self, request: FeatureSettingsRequest) -> bool:
     CP = self.vehicle_params()
@@ -253,7 +265,8 @@ class ControllerFeature:
         not request.vehicle_fingerprint or request.vehicle_fingerprint != self.vehicle_fingerprint()):
       return False
     CP = self.vehicle_params()
-    if CP is None or request.capability != self.capability(CP) or request.value not in controller_choices(CP):
+    row = self.row()
+    if CP is None or row is None or request.value not in row.choices or request.capability != self.capability(CP):
       return False
     raw, readable = read_saved(self.params, DOCUMENT_KEY, MAX_DOCUMENT_BYTES)
     learning, learning_readable = read_saved(self.params, LEARNING_OFF_KEY, 1)
@@ -266,7 +279,9 @@ class ControllerFeature:
       selected = selection_from_bytes(CP, raw)
       if selected.source == 'invalid':
         return False
-      encoded = replace_mode(raw, CP, MODES[request.value], learned=request.value == LEARNED_CHOICE)
+      force_torque = request.value == TORQUE_CHOICE or request.value == CHOICES[1] and (
+        steering_controller(CP) == 'pid' or selected.force_torque or selection_from_bytes(CP, None).force_torque)
+      encoded = replace_mode(raw, CP, MODES[request.value], force_torque=force_torque, learned=request.value == LEARNED_CHOICE)
     except (UnicodeError, ValueError, TypeError, OverflowError):
       return False
 

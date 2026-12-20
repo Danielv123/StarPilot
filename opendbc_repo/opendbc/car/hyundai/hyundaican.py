@@ -1,15 +1,68 @@
+import math
+
+from opendbc.car import structs
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.g90_lead import eligible as g90_lead_eligible
+from opendbc.car.hyundai.g90_lead import CanLeadData, eligible as g90_lead_eligible
 from opendbc.car.crc import CRC8J1850, mk_crc8_fun
 from opendbc.car.hyundai.values import is_blended, CAR, HyundaiFlags
 
 hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 
+_LEGACY_FCA_RADARS = {
+  CAR.HYUNDAI_KONA_EV: (HyundaiFlags.EV, b"\xf1\x00OSev SCC F-CUP      1.00 1.01 99110-K4000         "),
+  CAR.KIA_NIRO_PHEV_2022: (HyundaiFlags.HYBRID, b"\xf1\x00DEhe SCC FHCUP      1.00 1.00 99110-G5600         "),
+}
+_LEGACY_FCA_EXCLUDED = int(HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC)
+
+
+def uses_legacy_fca11(CP):
+  radar = _LEGACY_FCA_RADARS.get(CP.carFingerprint)
+  if radar is None:
+    return False
+  fuel, expected_version = radar
+  required_flags = fuel | HyundaiFlags.USE_FCA
+  if (CP.brand != 'hyundai' or
+      not CP.openpilotLongitudinalControl or CP.passive or CP.dashcamOnly or CP.notCar or
+      CP.flags & required_flags != required_flags or CP.flags & _LEGACY_FCA_EXCLUDED or is_blended(CP)):
+    return False
+  versions = []
+  for fw in CP.carFw:
+    if fw.ecu == structs.CarParams.Ecu.fwdRadar:
+      if fw.address != 0x7d0 or fw.subAddress != 0:
+        return False
+      version = bytes(fw.fwVersion)
+      if version.startswith(b'\xf1\x00'):
+        versions.append(version)
+  return bool(versions) and all(version == expected_version for version in versions)
+
+
+def _legacy_fca11_checksum(data):
+  return -sum(sum(divmod(byte, 16)) for byte in data) & 0xF
+
+
+def i30_camera_quiet(lkas11):
+  return lkas11["CF_Lkas_SysWarning"] == 0 and lkas11["CF_Lkas_LdwsSysState"] in (0, 1, 2, 3, 4)
+
 
 def create_lkas11(packer, frame, CP, apply_torque, steer_req,
                   torque_fault, lkas11, sys_warning, sys_state, enabled,
                   left_lane, right_lane,
-                  left_lane_depart, right_lane_depart, ray_lka_icon=None, aol_lka_icon=None):
+                  left_lane_depart, right_lane_depart, ray_lka_icon=None, aol_lka_icon=None, *, i30_hud_owned=False):
+  if CP.carFingerprint == CAR.HYUNDAI_I30_2026:
+    values = dict(lkas11)
+    if (not lkas11["CF_Lkas_ToiFlt"] and not lkas11["CF_Lkas_ActToi"] and lkas11["CR_Lkas_StrToqReq"] == 0 and
+        ((steer_req and not torque_fault and i30_camera_quiet(lkas11)) or
+         (i30_hud_owned and lkas11["CF_Lkas_LdwsSysState"] == lkas11["CF_Lkas_SysWarning"] == 15))):
+      values["CF_Lkas_LdwsSysState"] = sys_state
+      values["CF_Lkas_SysWarning"] = 3 if sys_warning else 0
+    values["CR_Lkas_StrToqReq"] = apply_torque
+    values["CF_Lkas_ActToi"] = steer_req
+    values["CF_Lkas_ToiFlt"] = torque_fault or lkas11["CF_Lkas_ToiFlt"]
+    values["CF_Lkas_MsgCount"] = frame % 16
+    data = packer.make_can_msg("LKAS11", 0, values)[1]
+    values["CF_Lkas_Chksum"] = hyundai_checksum(data[:6] + data[7:])
+    return packer.make_can_msg("LKAS11", 0, values)
+
   values = {s: lkas11[s] for s in [
     "CF_Lkas_LdwsActivemode",
     "CF_Lkas_LdwsSysState",
@@ -39,6 +92,7 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
   if CP.carFingerprint in (CAR.HYUNDAI_SONATA, CAR.HYUNDAI_PALISADE, CAR.KIA_NIRO_EV, CAR.KIA_NIRO_HEV_2021, CAR.KIA_NIRO_PHEV_2022, CAR.HYUNDAI_SANTA_FE,
                            CAR.HYUNDAI_IONIQ_EV_2020, CAR.HYUNDAI_IONIQ_PHEV, CAR.KIA_SELTOS, CAR.HYUNDAI_ELANTRA_2021, CAR.GENESIS_G70_2020,
                            CAR.HYUNDAI_ELANTRA_HEV_2021, CAR.HYUNDAI_SONATA_HYBRID, CAR.HYUNDAI_KONA_EV, CAR.HYUNDAI_KONA_HEV, CAR.HYUNDAI_KONA_EV_2022,
+                         CAR.HYUNDAI_KONA_EV_2023_NON_SCC,
                            CAR.HYUNDAI_SANTA_FE_2022, CAR.KIA_K5_2021, CAR.HYUNDAI_IONIQ_HEV_2022, CAR.HYUNDAI_SANTA_FE_HEV_2022,
                            CAR.HYUNDAI_SANTA_FE_PHEV_2022, CAR.KIA_STINGER_2022, CAR.KIA_K5_HEV_2020, CAR.KIA_CEED, CAR.KIA_XCEED_PHEV, CAR.KIA_CEED_PHEV,
                            CAR.HYUNDAI_AZERA_6TH_GEN, CAR.HYUNDAI_AZERA_HEV_6TH_GEN, CAR.HYUNDAI_CUSTIN_1ST_GEN, CAR.HYUNDAI_KONA_2022,
@@ -85,6 +139,10 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
     # Genesis and Optima fault when forwarding while engaged
     values["CF_Lkas_LdwsActivemode"] = 2
 
+  return pack_lkas11(packer, CP, values)
+
+
+def pack_lkas11(packer, CP, values):
   dat = packer.make_can_msg("LKAS11", 0, values)[1]
 
   if CP.flags & HyundaiFlags.CHECKSUM_CRC8:
@@ -132,9 +190,12 @@ def create_lfahda_mfc(packer, enabled, *, lfa_icon=None):
   return packer.make_can_msg("LFAHDA_MFC", 0, values)
 
 
-def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP, *, lead_data=None):
+def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP, *,
+                        lead_data=None, legacy_fca11=False, legacy_scc14=False):
   commands = []
-  if lead_data is not None and not g90_lead_eligible(CP):
+  if g90_lead_eligible(CP):
+    lead_data = lead_data or CanLeadData()
+  else:
     lead_data = None
 
   scc11_values = {
@@ -180,6 +241,12 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
     "ACCMode": 2 if enabled and long_override else 1 if enabled else 4, # stock will always be 4 instead of 0 after first disengage
     "ObjGap": 2 if hud_control.leadVisible else 0, # 5: >30, m, 4: 25-30 m, 3: 20-25 m, 2: < 20 m, 0: no lead
   }
+  if legacy_scc14:
+    legacy_request = ((int.from_bytes(scc12_dat, "little") >> 24) & 0x7FF) * 0.01 - 10.23
+    band = (legacy_request + 4.14) / 0.0986
+    scc14_values.update(ComfortBandLower=max(0, min(63, math.floor(band))) * 0.02,
+                        ComfortBandUpper=max(0, min(63, math.ceil(band))) * 0.02,
+                        JerkUpperLimit=upper_jerk * 0.1)
   if lead_data is not None:
     scc14_values.update(ObjGap=lead_data.object_gap, ObjDistStat=lead_data.object_rel_gap)
   commands.append(packer.make_can_msg("SCC14", 0, scc14_values))
@@ -195,8 +262,14 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
       "FCA_DrvSetStatus": 1,
       "FCA_Status": 1,  # AEB disabled
     }
-    fca11_dat = packer.make_can_msg("FCA11", 0, fca11_values)[1]
-    fca11_values["CR_FCA_ChkSum"] = hyundai_checksum(fca11_dat[:7])
+    if legacy_fca11:
+      fca11_values["CR_FCA_Alive"] = 0
+      fca11_values["CR_FCA_ChkSum"] = idx % 0xF
+      fca11_dat = packer.make_can_msg("FCA11", 0, fca11_values)[1]
+      fca11_values["CR_FCA_ChkSum"] |= _legacy_fca11_checksum(fca11_dat) << 4
+    else:
+      fca11_dat = packer.make_can_msg("FCA11", 0, fca11_values)[1]
+      fca11_values["CR_FCA_ChkSum"] = hyundai_checksum(fca11_dat[:7])
     commands.append(packer.make_can_msg("FCA11", 0, fca11_values))
 
   return commands

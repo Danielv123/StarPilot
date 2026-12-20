@@ -2,12 +2,12 @@ from collections.abc import Callable
 from openpilot.common.params import Params
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import KEY as HOLD_KEY, LABEL as HOLD_LABEL, DESCRIPTION as HOLD_DESCRIPTION
 from openpilot.common.time_helpers import system_time_valid
-from openpilot.system.ui.widgets.scroller import NavScroller
+from openpilot.starpilot.ui.umbra.menu_rows import ReadingPage as NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle, BigParamControl, BigCircleParamControl, GreyBigButton
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigInputDialog, BigConfirmationCircleButton
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.ui_state import ui_state, live_params
 from openpilot.starpilot.car.hyundai.aol import ioniq6_alpha_long_available
 from openpilot.starpilot.car.ford.longitudinal_preferences import release_long_available as ford_release_long_available
 from opendbc.car.volkswagen.meb_modes import MEB_CARS, settings_capable as meb_settings_capable
@@ -49,21 +49,23 @@ class DeveloperLayoutMici(NavScroller):
 
     def github_username_callback(username: str):
       if username:
-        self._ssh_keys_btn.set_value("Loading...")
+        self._ssh_keys_btn.set_value("loading...")
+        self._ssh_keys_btn.disabled_reason = "Wait for the SSH key request to finish."
         self._ssh_keys_btn.set_enabled(False)
 
         def on_response(error):
+          self._ssh_keys_btn.disabled_reason = "Wait for the SSH key request to finish."
           self._ssh_keys_btn.set_enabled(True)
           if error is None:
             self._ssh_keys_btn.set_value(username)
           else:
-            self._ssh_keys_btn.set_value("Not set")
+            self._ssh_keys_btn.set_value("not set")
             gui_app.push_widget(BigDialog("", error))
 
         self._ssh_fetcher.fetch(username, on_response)
       else:
         self._ssh_fetcher.clear()
-        self._ssh_keys_btn.set_value("Not set")
+        self._ssh_keys_btn.set_value("not set")
 
     def ssh_keys_callback():
       github_username = ui_state.params.get("GithubUsername") or ""
@@ -76,7 +78,7 @@ class DeveloperLayoutMici(NavScroller):
 
     txt_ssh = gui_app.texture("icons_mici/settings/developer/ssh.png", 56, 64)
     github_username = ui_state.params.get("GithubUsername") or ""
-    self._ssh_keys_btn = BigButton("SSH keys", "Not set" if not github_username else github_username, icon=txt_ssh,
+    self._ssh_keys_btn = BigButton("ssh keys", "not set" if not github_username else github_username, icon=txt_ssh,
                                    description="Grant SSH access to all public keys in your GitHub settings. Only enter your own username.")
     self._ssh_keys_btn.set_click_callback(ssh_keys_callback)
 
@@ -98,6 +100,7 @@ class DeveloperLayoutMici(NavScroller):
         return
       gui_app.push_widget(CloudProviderConfirmation(target, current['revision'], refresh_cloud))
     self._cloud_provider_btn.set_click_callback(choose_cloud)
+    self._cloud_provider_btn.disabled_reason = "Turn off the car and wait for Offroad to change this setting."
     self._cloud_provider_btn.set_enabled(ui_state.is_offroad)
     refresh_cloud()
 
@@ -157,8 +160,10 @@ class DeveloperLayoutMici(NavScroller):
 
     # Disable toggles that require offroad
     for item in onroad_blocked_toggles:
+      item.disabled_reason = "Turn off the car and wait for Offroad to change this setting."
       item.set_enabled(lambda: ui_state.is_offroad())
 
+    self._alpha_long_toggle.disabled_reason = "Turn off the car and wait for Offroad to change this setting."
     self._alpha_long_toggle.set_enabled(lambda: ui_state.is_offroad())
 
     # Set initial state
@@ -199,13 +204,13 @@ class DeveloperLayoutMici(NavScroller):
 
   def _on_always_hold(self, state: bool):
     if ui_state.is_offroad():
-      ui_state.params.put_bool(HOLD_KEY, state, block=True)
+      live_params(ui_state.params).put_bool(HOLD_KEY, state, block=True)
     self._always_hold_toggle.set_checked(ui_state.params.get_bool(HOLD_KEY))
 
   def _on_joystick_debug_mode(self, state: bool):
-    ui_state.params.put_bool("JoystickDebugMode", state, block=True)
-    ui_state.params.put_bool("LongitudinalManeuverMode", False, block=True)
-    ui_state.params.put_bool("LateralManeuverMode", False, block=True)
+    live_params(ui_state.params).put_bool("JoystickDebugMode", state, block=True)
+    live_params(ui_state.params).put_bool("LongitudinalManeuverMode", False, block=True)
+    live_params(ui_state.params).put_bool("LateralManeuverMode", False, block=True)
 
   def _on_alpha_long_enabled(self, state: bool):
     def do_toggle(_state: bool):
@@ -215,7 +220,7 @@ class DeveloperLayoutMici(NavScroller):
               ui_state.is_release and not (meb_settings_capable(ui_state.CP) or ford_release_long_available(ui_state.CP))))):
         self._update_toggles()
         return
-      ui_state.params.put_bool("AlphaLongitudinalEnabled", _state, block=True)
+      live_params(ui_state.params).put_bool("AlphaLongitudinalEnabled", _state, block=True)
       restart_needed_callback()
       self._update_toggles()
 

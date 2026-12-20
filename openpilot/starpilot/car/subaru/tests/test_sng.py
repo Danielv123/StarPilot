@@ -7,7 +7,7 @@ from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.sng import StopAndGo, SUPPORTED, prepare, selected
 from opendbc.car.subaru.sng_sender import replacement
 from opendbc.car.subaru.software_cruise import prepare as prepare_software, selected as software_selected
-from opendbc.car.subaru.values import CAR
+from opendbc.car.subaru.values import CAR, FROGGER_ANGLE_SIBLINGS
 
 
 @pytest.mark.parametrize('candidate', list(CAR))
@@ -30,14 +30,14 @@ def state():
   return cc, SimpleNamespace(out=out, close_distance=4.0, sng_lead_ready=True)
 
 
-def test_one_bounded_departure_burst_and_no_old_request_after_disable():
+def test_no_departure_burst_and_no_request_after_disable():
   owner = StopAndGo()
   cc, cs = state()
   assert owner.update(cc, cs, 0) == (False, False)
   cs.close_distance = 4.019607
-  assert owner.update(cc, cs, 1) == (True, False)
-  assert sum(owner.update(cc, cs, frame)[0] for frame in range(2, 30)) == 14
-  for frame in range(30, 100):
+  assert owner.update(cc, cs, 1) == (False, False)
+  assert owner.departure_seen
+  for frame in range(2, 100):
     cs.close_distance = 4.0 if frame % 2 else 4.019607
     assert not owner.update(cc, cs, frame)[0]
   cc.enabled = False
@@ -46,13 +46,13 @@ def test_one_bounded_departure_burst_and_no_old_request_after_disable():
   assert owner.update(cc, cs, 101) == (False, False)
 
 
-def test_dom_global_hold_timing_and_clear_on_lead_loss():
+def test_hold_readiness_after_settling_and_clear_on_lead_loss():
   owner = StopAndGo()
   cc, cs = state()
   pulses = [frame for frame in range(111) if owner.update(cc, cs, frame)[1]]
-  assert pulses == [51, 52, 53, 54, 55, 106, 107, 108, 109, 110]
+  assert pulses == list(range(51, 111))
   cs.close_distance += 0.02
-  assert owner.update(cc, cs, 111)[0]
+  assert not owner.update(cc, cs, 111)[0]
   cc.hudControl.leadVisible = False
   assert owner.update(cc, cs, 112) == (False, False)
   cc.hudControl.leadVisible = True
@@ -71,15 +71,15 @@ def test_dom_global_hold_timing_and_clear_on_lead_loss():
     ('canTimeout', True),
   ],
 )
-def test_physical_vetoes_clear_pending_burst(field, value):
+def test_physical_vetoes_clear_departure_state(field, value):
   owner = StopAndGo()
   cc, cs = state()
   owner.update(cc, cs, 0)
   cs.close_distance += 0.02
-  assert owner.update(cc, cs, 1)[0]
+  assert not owner.update(cc, cs, 1)[0] and owner.departure_seen
   setattr(cs.out, field, value)
   assert owner.update(cc, cs, 2) == (False, False)
-  assert owner.remaining == 0 and owner.previous_distance is None
+  assert owner.remaining == 0 and owner.previous_distance is None and not owner.departure_seen
 
 
 @pytest.mark.parametrize('address', [0x40, 0x139])
@@ -142,6 +142,18 @@ def test_sng_standstill_request_withdrawal_is_exact_and_does_not_grant_axis():
   assert sng_standstill_lateral_inhibit(cp, stopped)
   stopped.standstill = False
   assert not sng_standstill_lateral_inhibit(cp, stopped)
+  # Non-Legacy Subarus keep upstream standstill-only inhibit even with initial_wait=True.
+  stopped.brakePressed = True
+  assert not sng_standstill_lateral_inhibit(cp, stopped, initial_wait=True)
+  # Legacy 2025 + siblings rolling with foot lightly on brake wait before Panda's initial !brake_pressed grant, then release once brake lifts.
+  for car_id in sorted(FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025}):
+    stopped.brakePressed = True
+    legacy_cp = CarInterface.get_params(car_id, gen_empty_fingerprint(), [], False, False, False)
+    legacy_cp.alternativeExperience = 32
+    assert sng_standstill_lateral_inhibit(legacy_cp, stopped, initial_wait=True)
+    assert not sng_standstill_lateral_inhibit(legacy_cp, stopped, initial_wait=False)
+    stopped.brakePressed = False
+    assert not sng_standstill_lateral_inhibit(legacy_cp, stopped, initial_wait=True)
   cp.openpilotLongitudinalControl = True
   stopped.standstill = True
   assert not sng_standstill_lateral_inhibit(cp, stopped)

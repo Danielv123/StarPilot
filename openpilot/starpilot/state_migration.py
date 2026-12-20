@@ -31,7 +31,7 @@ VEHICLE_PREFERENCE_KEYS = frozenset({
   'VoltOnePedalMode', 'TeslaCoopSteering', 'TeslaAOLScreenTap',
   'TeslaAOLDisengageOnBrake', 'SubaruAvhStartup', 'SubaruStopStartOff',
   'SubaruSNG', 'SubaruRedneckCruise', 'ToyotaAutoHold',
-  'JeepBrakeHold', 'DriveModeProfiles', 'DriveModeAcceleration',
+  'JeepBrakeHold', 'PacificaHybridEcoMaxFutureSpeed', 'DriveModeProfiles', 'DriveModeAcceleration',
   'DriveModeDeceleration', 'NostalgiaMode', 'RemapCancelToDistance',
   'FordHandsFreeCluster',
 })
@@ -571,14 +571,16 @@ def prepare_manager_start(params, storage, *, dry_run=False, auto_migrate=False)
     incompatible_keys = {key for key in CACHE_KEYS if key in values and inspect_cache(key, values[key]).status != 'valid'}
     invalid_booleans = any(getattr(params.get_type(key), 'name', None) == 'BOOL' and raw not in (b'0', b'1')
                            for key, raw in values.items() if key in known)
+    reconstructible = {'CarParamsCache', 'CarParamsPersistent', 'CarParamsPrevRoute'}
     if (auto_migrate and not dry_run and initialized and not foreign_handoff and unknown and
-        not invalid_preferences and not invalid_booleans and not incompatible_keys and
+        not invalid_preferences and not invalid_booleans and incompatible_keys <= reconstructible and
         'LocationFilterInitialState' not in values):
       values = _migrate_first_start(params, namespace, storage, values, known, CACHE_KEYS, inspect_cache,
-                                    retire_keys=unknown)
+                                    retire_keys=unknown | incompatible_keys)
       unknown = set()
+      incompatible_keys = set()
     if (auto_migrate and not dry_run and initialized and incompatible_keys and
-        incompatible_keys <= {'CarParamsCache', 'CarParamsPersistent', 'CarParamsPrevRoute'} and
+        incompatible_keys <= reconstructible and
         not unknown and not invalid_preferences and not invalid_booleans and 'LocationFilterInitialState' not in values):
       values = _migrate_first_start(params, namespace, storage, values, known, CACHE_KEYS, inspect_cache,
                                     retire_keys=incompatible_keys)
@@ -605,6 +607,12 @@ def prepare_manager_start(params, storage, *, dry_run=False, auto_migrate=False)
       snapshot = _save_snapshot(values, storage / 'snapshots')
       raise MigrationRequired(f"Settings require migration before startup; raw recovery snapshot: {snapshot}")
     if auto_migrate and not dry_run:
+      from openpilot.starpilot.lateral.lane_change_preferences import KEY as LANE_CHANGE_KEY, decode, to_value
+
+      if LANE_CHANGE_KEY in values:
+        lane_change = decode(values[LANE_CHANGE_KEY], upgrade_only=True)
+        if lane_change is not None:
+          _atomic_write(namespace / LANE_CHANGE_KEY, canonical_json(to_value(lane_change)))
       _backfill_dashboard_history(namespace, storage)
     if (not initialized or foreign_handoff) and not dry_run:
       _atomic_write(marker, canonical_json(identity))

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from openpilot.common.params import Params
 from openpilot.starpilot.galaxy.access import GalaxyAccessOwner
@@ -15,7 +16,7 @@ from openpilot.starpilot.galaxy.server import make_remote_server, make_server
 from openpilot.starpilot.galaxy.software_operations import SoftwareOperations
 from openpilot.starpilot.galaxy.software_status import SoftwareStatus
 from openpilot.starpilot.galaxy.tests.test_software_operations import FakeProcess
-from openpilot.starpilot.software.auto_install import InstallSettings
+from openpilot.starpilot.software import save_me
 
 
 class SoftwareHttpTest(unittest.TestCase):
@@ -38,8 +39,7 @@ class SoftwareHttpTest(unittest.TestCase):
     self.process = FakeProcess()
     self.parked = True
     self.operations = SoftwareOperations(self.params, parked=lambda: self.parked, process=self.process,
-                                         installed=installed, finalized=root / 'finalized', metadata=root / 'metadata.git',
-                                         install_settings=InstallSettings(root / 'install-settings'))
+                                         installed=installed, finalized=root / 'finalized', metadata=root / 'metadata.git')
     self.access = GalaxyAccessOwner(root / 'access')
     self.pairing = RemotePairing(root / 'pairing')
     self.local = make_server(port=0, owner=self.access, remote_pairing=self.pairing,
@@ -105,23 +105,14 @@ class SoftwareHttpTest(unittest.TestCase):
         self.assertEqual(self.request('/api/software/action', payload=payload, remote=remote, cookie=cookie)[0], 409)
     self.assertEqual(self.process.sent, [])
 
-  def test_local_and_remote_auto_install_schedule_roundtrip_requires_offroad(self):
-    for remote in (False, True):
-      cookie = self.remote_cookie if remote else self.local_cookie
-      status, value, _ = self.request('/api/software/status?history=0', remote=remote, cookie=cookie)
+  def test_restart_schedule_configuration_is_removed(self):
+    for remote, cookie in ((False, self.local_cookie), (True, self.remote_cookie)):
+      status, value, _ = self.request('/api/software/status', remote=remote, cookie=cookie)
       self.assertEqual(status, 200)
-      payload = {'action': 'install-preferences', 'automaticInstalls': True, 'restartSchedule': '30 2 * * 1-5',
-                 'expectedRevision': value['operations']['installPreferenceRevision']}
-      self.parked = False
-      self.assertEqual(self.request('/api/software/action', payload=payload, remote=remote, cookie=cookie)[0], 409)
-      self.parked = True
-      status, saved, _ = self.request('/api/software/action', payload=payload, remote=remote, cookie=cookie)
-      self.assertEqual(status, 200)
-      self.assertTrue(saved['operations']['automaticInstalls'])
-      self.assertEqual(saved['operations']['restartSchedule'], '30 2 * * 1-5')
-      self.assertEqual(self.request('/api/software/action', payload=payload, remote=remote, cookie=cookie)[0], 409)
-    self.assertEqual(self.process.sent, [])
-    self.assertFalse(self.params.get_bool('DoReboot'))
+      self.assertNotIn('automaticInstalls', value['operations'])
+      self.assertNotIn('restartSchedule', value['operations'])
+      status, _, _ = self.request('/api/software/action', payload={'action': 'install-preferences'}, remote=remote, cookie=cookie)
+      self.assertEqual(status, 400)
 
   def test_remote_auth_origin_and_parked_rules_cannot_be_bypassed(self):
     payload = {'action': 'preferences', 'automaticDownloads': False, 'expectedAutomaticDownloads': True}
@@ -132,4 +123,56 @@ class SoftwareHttpTest(unittest.TestCase):
     self.parked = False
     self.assertEqual(self.request('/api/software/action', payload=payload, remote=True, cookie=self.remote_cookie)[0], 409)
     self.assertFalse(Path(self.params.get_param_path('UpdaterAutomaticDownloads')).exists())
+    self.assertEqual(self.process.sent, [])
+
+  def test_save_me_queues_once_over_local_or_remote_when_parked(self):
+    path = '/api/software/action'
+    payload = {'action': 'save-me', 'confirmation': save_me.CONFIRMATION}
+    with tempfile.TemporaryDirectory() as root, patch.object(save_me, 'available', return_value=True), \
+         patch.object(save_me, 'REQUEST', Path(root) / 'request'):
+      for remote, cookie in ((True, self.remote_cookie), (False, self.local_cookie)):
+        self.assertEqual(self.request(path, payload=payload, remote=remote)[0], 401)
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie, origin='https://wrong.example')[0], 403)
+        self.assertEqual(self.request(path, payload=payload | {'confirmation': 'yes'}, remote=remote, cookie=cookie)[0], 400)
+        self.parked = False
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        self.parked = True
+        self.params.put('UpdaterState', 'updating...', block=True)
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        self.params.put('UpdaterState', 'idle', block=True)
+        self.assertFalse(save_me.REQUEST.exists())
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[:2], (200, {'resetRequested': True}))
+        self.assertTrue(save_me.REQUEST.is_dir())
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        save_me.clear_request()
+    self.assertFalse(self.params.get_bool('DoUninstall'))
+    self.assertFalse(self.params.get_bool('DoReboot'))
+    self.assertEqual(self.process.sent, [])
+
+  def test_restart_requires_local_or_remote_session_confirmation_and_parked_state(self):
+    path = '/api/software/action'
+    payload = {'action': 'restart', 'confirmed': True}
+    with tempfile.TemporaryDirectory() as root, patch('openpilot.starpilot.galaxy.software_operations.COMMA_HARDWARE', True), \
+         patch.object(save_me, 'REQUEST', Path(root) / 'request'):
+      for remote, cookie in ((True, self.remote_cookie), (False, self.local_cookie)):
+        self.assertEqual(self.request(path, payload=payload, remote=remote)[0], 401)
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie, origin='https://wrong.example')[0], 403)
+        self.assertEqual(self.request(path, payload=payload | {'confirmed': 1}, remote=remote, cookie=cookie)[0], 400)
+        self.parked = False
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        self.parked = True
+        self.params.put('UpdaterState', 'updating...', block=True)
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        self.params.put('UpdaterState', 'idle', block=True)
+        save_me.request()
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        save_me.clear_request()
+        self.assertFalse(self.params.get_bool('DoReboot'))
+        self.params.put_bool('DisableUpdates', True, block=True)
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[:2], (200, {'restartRequested': True}))
+        self.assertTrue(self.params.get_bool('DoReboot'))
+        self.assertEqual(self.request(path, payload=payload, remote=remote, cookie=cookie)[0], 409)
+        self.params.put_bool('DoReboot', False, block=True)
+    self.assertFalse(self.params.get_bool('DoUninstall'))
+    self.assertFalse(self.params.get_bool('DoShutdown'))
     self.assertEqual(self.process.sent, [])

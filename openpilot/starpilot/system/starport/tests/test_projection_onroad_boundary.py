@@ -378,17 +378,17 @@ class TestProjectionOnroad(unittest.TestCase):
         return True, False
       def close(self): pass
 
-    drive = object()
+    from opendbc.car.structs import car as car_schema
+
     saved = SimpleNamespace(enabled=True, mask='mask', invert=False, on_blinker=False, on_bsm=True)
     vasm = SimpleNamespace(readable=True, valid=True, fingerprint='fp', preferences=SimpleNamespace(enabled=True))
     car = SimpleNamespace(leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
-                          canValid=True, gearShifter=drive)
+                          canValid=True, gearShifter=car_schema.CarState.GearShifter.manumatic)
     native.ui_state.params = object()
     native.display_message = lambda _sm, name, *_a, **_k: car if name == 'carState' else None
     native.pip_renderer, native.pip_warning = Renderer, FakeWarning
     native.read_pip, native.read_vasm = (lambda _p: saved), (lambda _p: vasm)
     native.clock_pair_ns = lambda: (1, 2)
-    native.car_schema = SimpleNamespace(CarState=SimpleNamespace(GearShifter=SimpleNamespace(drive=drive)))
     native.pip_signals = lambda *values: values
     native.pip_rect = lambda *values: values
     native.pip_widgets = ('pip_left', 'pip_right')
@@ -635,7 +635,7 @@ class TestProjectionOnroad(unittest.TestCase):
     chill, experimental = State(), State(experimental_enabled=True)
     self.assertIs(view._with_mode_notice(chill, 0), chill, "the drive's starting mode is not announced")
     shown = view._with_mode_notice(experimental, 1_000)
-    self.assertEqual((shown.alert.size, shown.alert.text1), ('small', 'Experimental Mode'))
+    self.assertEqual((shown.alert.size, shown.alert.text1), ('small', 'End to End'))
     real = State(Alert(size='full', text1='Take Control'), experimental_enabled=True)
     self.assertIs(view._with_mode_notice(real, 2_000), real, 'a real alert wins')
     self.assertIs(view._with_mode_notice(experimental, 1_000 + projection.MODE_NOTICE_NS), experimental)
@@ -655,14 +655,14 @@ class TestProjectionOnroad(unittest.TestCase):
     def parked(experimental):
       return State(experimental_enabled=experimental, conditional_configured=ModeChoice.CCM, engaged=False)
     view._with_mode_notice(parked(False), 0)
-    self.assertEqual(view._with_mode_notice(parked(True), 1).alert.text1, 'Experimental Mode')
+    self.assertEqual(view._with_mode_notice(parked(True), 1).alert.text1, 'End to End')
     self.assertEqual(view._with_mode_notice(parked(False), 3_000_000_000).alert.text1, 'Chill Mode')
 
     view = projection.ProjectionOnroad(dependencies=native)
     view._with_mode_notice(conditional('manual_chill', False), 0)
     for now, frame in enumerate((conditional('lead', True), conditional('manual_experimental', True)), start=1):
       shown = view._with_mode_notice(frame, now)
-    self.assertEqual(shown.alert.text1, 'Experimental Mode')
+    self.assertEqual(shown.alert.text1, 'End to End')
     quiet = view._with_mode_notice(conditional('cruising', False), 10_000_000_000)
     self.assertEqual(quiet.alert.text1, '')
     stopped = State(experimental_enabled=True, conditional_configured=ModeChoice.CEM, engaged=False)

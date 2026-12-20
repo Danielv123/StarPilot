@@ -1,11 +1,13 @@
+import math
 import time
 
 from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.interfaces import MAX_CTRL_SPEED, CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState
-from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, CanBus, SubaruFlags, SubaruSafetyFlags
+from opendbc.car.subaru.values import (CAR, FROGGER_ANGLE_SIBLINGS, EARLY_GLOBAL_TORQUE_CARS, GLOBAL_ES_ADDR,
+                                       CanBus, SubaruFlags, SubaruSafetyFlags, crosstrek_oscillation_eps)
 
 GEN2_ANGLE_PORTS = frozenset((CAR.SUBARU_CROSSTREK_2025, CAR.SUBARU_IMPREZA_2025, CAR.SUBARU_LEGACY_2025,
                                CAR.SUBARU_ASCENT_2023, CAR.SUBARU_FORESTER_2022, CAR.SUBARU_OUTBACK_2023))
@@ -14,6 +16,17 @@ GEN2_ANGLE_PORTS = frozenset((CAR.SUBARU_CROSSTREK_2025, CAR.SUBARU_IMPREZA_2025
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
+  DRIVABLE_GEARS = (structs.CarState.GearShifter.manumatic,)
+
+  @staticmethod
+  def get_pid_accel_limits(CP, current_speed, cruise_speed, *, faster_takeoffs=False):
+    lower, upper = CarInterfaceBase.get_pid_accel_limits(CP, current_speed, cruise_speed, faster_takeoffs=faster_takeoffs)
+    if CP.carFingerprint == CAR.SUBARU_CROSSTREK_2018 and CP.openpilotLongitudinalControl:
+      # This Alpha profile continued requesting acceleration past the driver's set speed.
+      speed_valid = math.isfinite(current_speed) and 0.0 < cruise_speed <= MAX_CTRL_SPEED
+      speed_error = cruise_speed - current_speed if speed_valid else 0.0
+      upper = min(upper, max(0.0, speed_error / 1.5))
+    return lower, upper
 
   def update(self, can_packets):
     source = self.CS.startup_sources
@@ -58,7 +71,7 @@ class CarInterface(CarInterfaceBase):
     if not (ret.flags & SubaruFlags.PREGLOBAL) and 0x323 in fingerprint[2]:
       ret.flags |= SubaruFlags.SEND_INFOTAINMENT.value
 
-    if candidate == CAR.SUBARU_ASCENT_2023 and fingerprint[CanBus.camera].get(0x3C4) == 8:
+    if candidate in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_ASCENT_2023, CAR.SUBARU_LEGACY_2025} and fingerprint[CanBus.camera].get(0x3C4) == 8:
       ret.flags |= SubaruFlags.ASCENT_LKAS_ALERT.value
 
     if ret.flags & SubaruFlags.PREGLOBAL:
@@ -75,6 +88,8 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LKAS_ANGLE.value
         if candidate in (CAR.SUBARU_LEGACY_2025, CAR.SUBARU_ASCENT_2023, CAR.SUBARU_OUTBACK_2023):
           ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.FIXED_ANGLE_LIMITS.value
+        if candidate in FROGGER_ANGLE_SIBLINGS and ret.flags & SubaruFlags.ASCENT_LKAS_ALERT:
+          ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.ASCENT_LKAS_ALERT.value
         if candidate == CAR.SUBARU_OUTBACK_2023:
           ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.D_PLATFORM.value
         if candidate == CAR.SUBARU_ASCENT_2023:
@@ -98,7 +113,8 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0., 20.], [0., 20.]]
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.0025, 0.1], [0.00025, 0.01]]
 
-    elif candidate == CAR.SUBARU_IMPREZA:
+    elif candidate in EARLY_GLOBAL_TORQUE_CARS:
+      ret.safetyConfigs[0].safetyParam = SubaruSafetyFlags.EARLY_GLOBAL_TORQUE.value
       ret.steerActuatorDelay = 0.4  # end-to-end angle controller
       ret.lateralTuning.init('pid')
       ret.lateralTuning.pid.kf = 0.00005
@@ -109,7 +125,9 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.init('pid')
       ret.lateralTuning.pid.kf = 0.00005
       ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0., 14., 23.], [0., 14., 23.]]
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.045, 0.042, 0.20], [0.04, 0.035, 0.045]]
+      # Reduce highway angle-error feedback for the EPS calibration that rang on curve exit.
+      highway_kp = 0.13 if crosstrek_oscillation_eps(candidate, car_fw) else 0.20
+      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.045, 0.042, highway_kp], [0.04, 0.035, 0.045]]
 
     elif candidate == CAR.SUBARU_CROSSTREK_HYBRID:
       ret.steerActuatorDelay = 0.1
@@ -131,7 +149,8 @@ class CarInterface(CarInterfaceBase):
       ret.steerActuatorDelay = 0.15
 
     elif candidate == CAR.SUBARU_OUTBACK_PREGLOBAL:
-      pass
+      ret.dashcamOnly = False
+      ret.safetyConfigs[0].safetyParam = SubaruSafetyFlags.PREGLOBAL_OUTBACK_STOCK_ACC.value
     else:
       raise ValueError(f"unknown car: {candidate}")
 

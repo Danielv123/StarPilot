@@ -225,8 +225,6 @@ def test_supported_hardware_uses_existing_alternate_firmware(setup, monkeypatch,
     HW_TYPE_TRES = Panda.HW_TYPE_TRES
     HW_TYPE_RED_PANDA = Panda.HW_TYPE_RED_PANDA
     HW_TYPE_CUATRO = Panda.HW_TYPE_CUATRO
-    HEALTH_PACKET_VERSION = 1
-    CAN_PACKET_VERSION = 2
     bootstub = False
 
     def __init__(self, serial):
@@ -253,7 +251,7 @@ def test_supported_hardware_uses_existing_alternate_firmware(setup, monkeypatch,
       return b'image'
 
     def get_packets_versions(self):
-      return (1, 2) if protocol_ok else (0, 0)
+      return pandad.PACKET_VERSIONS if protocol_ok else (0, 0)
 
     def close(self):
       pass
@@ -363,3 +361,12 @@ def test_ioniq6_c4_with_implicit_auto_and_factory_long_can_enable_remote_climate
   request = replace(row_request(row, 'On'), confirmation=True, vehicle_fingerprint=state.cp.carFingerprint)
   assert owner.apply(request)
   assert startup_choice(params) == FirmwareChoice(hkg=True)
+
+
+@pytest.mark.parametrize('wake', [None, 'gm', 'hkg', 'tesla'])
+@pytest.mark.parametrize('can_only', [False, True])
+def test_c3_paired_firmware_preserves_profile(wake, can_only):
+  normal = FirmwareChoice(gm=wake == 'gm', hkg=wake == 'hkg', tesla=wake == 'tesla', can_only=can_only)
+  trial = replace(normal, paired_f4=True)
+  assert trial.filename('panda.bin.signed') == normal.filename('panda.bin.signed').replace('panda', 'panda_paired')
+  assert trial.filename('panda_h7.bin.signed') == normal.filename('panda_h7.bin.signed')

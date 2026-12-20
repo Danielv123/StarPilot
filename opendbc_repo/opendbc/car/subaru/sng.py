@@ -2,10 +2,10 @@
 
 from opendbc.car import structs
 from opendbc.car.subaru.stock_aol import IMPREZA_MAIN_AOL
-from opendbc.car.subaru.values import CAR, SubaruFlags
+from opendbc.car.subaru.values import CAR, EARLY_GLOBAL_TORQUE_CARS, SubaruFlags, SubaruSafetyFlags
 
 STOP_AND_GO = 8
-SUPPORTED = frozenset((CAR.SUBARU_ASCENT, CAR.SUBARU_IMPREZA, CAR.SUBARU_IMPREZA_2020, CAR.SUBARU_FORESTER))
+SUPPORTED = EARLY_GLOBAL_TORQUE_CARS | {CAR.SUBARU_ASCENT, CAR.SUBARU_IMPREZA_2020, CAR.SUBARU_FORESTER}
 
 
 def eligible(cp):
@@ -16,6 +16,8 @@ def eligible(cp):
         return False
       word &= ~IMPREZA_MAIN_AOL
     words = (0, 8, 512, 520) if cp.carFingerprint == CAR.SUBARU_IMPREZA_2020 else (0, 8)
+    if cp.carFingerprint in EARLY_GLOBAL_TORQUE_CARS:
+      words = (SubaruSafetyFlags.EARLY_GLOBAL_TORQUE, SubaruSafetyFlags.EARLY_GLOBAL_TORQUE | STOP_AND_GO)
     return bool(
       cp.brand == 'subaru'
       and cp.carFingerprint in SUPPORTED
@@ -86,13 +88,14 @@ class StopAndGo:
       self.departure_seen = False
       self.remaining = 0
     duration = frame - self.last_standstill_frame
+    # The sender starts each burst on its first fresh brake frame and owns the repeat interval.
     speed = state.standstill and duration > 50
-    if duration >= 55:
-      self.last_standstill_frame = frame
     if state.standstill and self.previous_distance is not None and 3.0 < distance < 4.5 and distance > self.previous_distance and not self.departure_seen:
       self.departure_seen = True
-      self.remaining = 15
-    throttle = state.standstill and self.remaining > 0
-    self.remaining = max(0, self.remaining - 1)
+    # No throttle spoof on departure: on the recorded stops it made EyeSight
+    # release the hold and then re-apply the brake. The hold pulses above
+    # carry the stop until the driver's own gas press, which releases the
+    # hold in one step.
+    throttle = False
     self.previous_distance = distance
     return throttle, speed

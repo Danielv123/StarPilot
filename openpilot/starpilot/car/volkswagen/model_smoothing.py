@@ -1,11 +1,13 @@
-"""Restore the manual Golf's factory PID/PopV2 target and timing contract."""
+"""Restore the manual Golf's factory PID target timing for verified Small models."""
 import math
 
 from opendbc.car import structs
 from opendbc.car.volkswagen.values import CAR, VolkswagenFlags
+from openpilot.starpilot.car.volkswagen.torque_response import supported as chronos_torque_supported
 from openpilot.starpilot.models.receipt import process_start_ticks, read_receipt
 from openpilot.starpilot.models.status import ModelLoad, ModelVariant
 
+CHRONOS_SHA256 = "5d8d09419fe0aaffbf145243b76eab866fecb37718c37ce42894112629a668f0"
 POPV2_SHA256 = "e147dd4f0d7be4e7931ebc2b07eb28a0eda08a7b26e562188d53e22efc340e58"
 
 
@@ -19,7 +21,8 @@ def supported(cp):
     return False
   owners = [c for c in cp.safetyConfigs if c.safetyModel not in
             (structs.CarParams.SafetyModel.silent, structs.CarParams.SafetyModel.noOutput)]
-  if len(owners) != 1 or owners[0].safetyModel != structs.CarParams.SafetyModel.volkswagen or owners[0].safetyParam not in (0, 1, 8, 9, 24, 25, 40, 41):
+  if (len(owners) != 1 or owners[0].safetyModel != structs.CarParams.SafetyModel.volkswagen or
+      owners[0].safetyParam not in (0, 1, 8, 9, 24, 25, 40, 41, 0x41, 0x59)):
     return False
   pid = cp.lateralTuning.pid
   return (list(pid.kpBP) == [0.] and list(pid.kiBP) == [0.] and len(pid.kpV) == len(pid.kiV) == 1 and
@@ -27,9 +30,15 @@ def supported(cp):
               ((pid.kpV[0], .6), (pid.kiV[0], .2), (pid.kf, .00006))))
 
 
+STABLE_PID_MODELS = {
+  'pop223': POPV2_SHA256,
+  'spz_polaris_vega': '863de9a72463f9ce51b69b47600db7dcd77c45d232f4913c389f9ea398e3fb2e',
+}
+
+
 def seconds(cp, load):
-  return .1 if (supported(cp) and isinstance(load, ModelLoad) and load.model_id == 'pop223' and
-                load.variant == ModelVariant.SMALL and load.artifact_sha256 == POPV2_SHA256 and
+  return .1 if (supported(cp) and isinstance(load, ModelLoad) and load.model_id in STABLE_PID_MODELS and
+                load.variant == ModelVariant.SMALL and load.artifact_sha256 == STABLE_PID_MODELS[load.model_id] and
                 load.fallback_reason is None) else 0.
 
 
@@ -37,12 +46,15 @@ class ControlSmoothing:
   def __init__(self, cp):
     self.cp = cp
     self.supported = supported(cp)
+    self.torque_supported = chronos_torque_supported(cp)
+    self.chronos_active = False
     self.load: ModelLoad | None = None
     self.next_read_ns = 0
     self.last_ns = 0
 
   def seconds(self, model_ns, now_ns):
-    if not self.supported:
+    self.chronos_active = False
+    if not (self.supported or self.torque_supported):
       return 0.
     if now_ns < self.last_ns:
       self.load = None
@@ -55,4 +67,7 @@ class ControlSmoothing:
         self.load = None
     if self.load is None or model_ns <= 0 or not 0 < self.load.loaded_mono_ns <= now_ns:
       return 0.
-    return seconds(self.cp, self.load)
+    self.chronos_active = (self.torque_supported and self.load.model_id == 'chronos' and self.load.variant == ModelVariant.SMALL and
+                           self.load.artifact_sha256 == CHRONOS_SHA256 and self.load.fallback_reason is None and
+                           self.load.loaded_mono_ns <= model_ns <= now_ns and now_ns - model_ns <= 125_000_000)
+    return seconds(self.cp, self.load) if self.supported else 0.

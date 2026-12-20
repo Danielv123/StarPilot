@@ -89,6 +89,21 @@ bool safety_test_rx_health_fixture(unsigned int variant, bool canfd) {
   return healthy;
 }
 
+int get_rx_checks_len(void) {
+  return current_safety_config.rx_checks_len;
+}
+
+// all RX checks valid, check stale last received age us ago
+void set_rx_checks_received(int stale, uint32_t age) {
+  for (int i = 0; i < current_safety_config.rx_checks_len; i++) {
+    rx_status[i].msg_seen = true;
+    rx_status[i].valid_checksum = true;
+    rx_status[i].valid_quality_flag = true;
+    rx_status[i].wrong_counters = 0;
+    rx_status[i].last_timestamp = (i == stale) ? (timer_cnt - age) : timer_cnt;
+  }
+}
+
 void set_controls_allowed(bool c){
   controls_allowed = c;
 }
@@ -382,57 +397,6 @@ bool safety_test_toyota_invalid_counter_status(void) {
   return !safety_rx_checks_invalid;
 }
 
-// Model retained/uninitialized H7 NOLOAD memory before a fresh Volvo mode init.
-// Test-only helper: do not corrupt a workspace currently selected by safety.
-bool safety_test_volvo_cma_poison_workspace(void) {
-  if (current_safety_mode != SAFETY_NOOUTPUT) {
-    return false;
-  }
-  memset(volvo_cma_rx_checks_workspace(), 0xA5, VOLVO_CMA_RX_CHECK_COUNT * sizeof(RxCheck));
-  memset(volvo_cma_relay_data, 0xA5, sizeof(volvo_cma_relay_data));
-  memset(volvo_cma_relay_ts, 0xA5, sizeof(volvo_cma_relay_ts));
-  memset(volvo_cma_relay_valid, 0xA5, sizeof(volvo_cma_relay_valid));
-  memset(volvo_cma_relay_index, 0xA5, sizeof(volvo_cma_relay_index));
-  volvo_cma_lca2_primary_seen = true;
-  volvo_cma_lca2_primary_last = 0xA5U;
-  volvo_cma_lca2_primary_counter = 0xA5U;
-  volvo_cma_lca2_second_seen = true;
-  volvo_cma_lca2_second_last = 0xA5U;
-  volvo_cma_lca2_second_wrong = 99;
-  volvo_cma_lca2_phase_valid = true;
-  volvo_cma_lca2_phase_one = 0xA5U;
-  volvo_cma_lca2_phase_two = 0xA5U;
-  volvo_cma_lca2_phase_offset = 0xA5U;
-  volvo_cma_gear_seen = true;
-  volvo_cma_drive_gear = true;
-  volvo_cma_gear_ts = 0xA5A5A5A5U;
-  return true;
-}
-
-// Called after selecting CMA/SPA and before any RX: every retained cache field
-// must be initialized, even though invalid entries could not authorize TX.
-bool safety_test_volvo_cma_cold_state_zeroed(void) {
-  if ((current_safety_mode != SAFETY_VOLVO) || ((current_safety_param > 1U) && (current_safety_param != 5U))) {
-    return false;
-  }
-  bool cleared = !volvo_cma_lca2_primary_seen && (volvo_cma_lca2_primary_last == 0U) &&
-    (volvo_cma_lca2_primary_counter == 0U) && !volvo_cma_lca2_second_seen &&
-    (volvo_cma_lca2_second_last == 0U) && (volvo_cma_lca2_second_wrong == 0) &&
-    !volvo_cma_lca2_phase_valid && (volvo_cma_lca2_phase_one == 0U) &&
-    (volvo_cma_lca2_phase_two == 0U) && (volvo_cma_lca2_phase_offset == 0U) &&
-    !volvo_cma_gear_seen && !volvo_cma_drive_gear && (volvo_cma_gear_ts == 0U);
-  for (uint8_t i = 0U; i < VOLVO_CMA_RELAY_COUNT; i++) {
-    cleared &= volvo_cma_relay_index[i] == 0U;
-    for (uint8_t j = 0U; j < 4U; j++) {
-      cleared &= !volvo_cma_relay_valid[i][j] && (volvo_cma_relay_ts[i][j] == 0U);
-      for (uint8_t b = 0U; b < 8U; b++) {
-        cleared &= volvo_cma_relay_data[i][j][b] == 0U;
-      }
-    }
-  }
-  return cleared;
-}
-
 // Test transport adapter only; enforces the actual board startup mode guard.
 bool tesla_preap_test_config_word(uint16_t index, uint16_t value) {
   const bool non_car = (current_safety_mode == SAFETY_SILENT) || (current_safety_mode == SAFETY_NOOUTPUT) ||
@@ -441,6 +405,32 @@ bool tesla_preap_test_config_word(uint16_t index, uint16_t value) {
 }
 unsigned int tesla_preap_test_config_read(uint8_t *out) {
   return tesla_preap_pedal_config_read(out);
+}
+
+// Tesla scroll speed sync state for native tests: one bit per flag in declaration
+// order, whether a request was sent this session, and the request tokens in bits 16-23.
+unsigned int safety_test_tesla_sync_state(void) {
+  return (tesla_sync_enabled ? 1U : 0U) | (tesla_sync_seen ? 2U : 0U) | (tesla_sync_di_seen ? 4U : 0U) |
+    (tesla_sync_di_valid ? 8U : 0U) | (tesla_sync_neutral ? 16U : 0U) | (tesla_sync_blocked ? 32U : 0U) |
+    (tesla_sync_pending ? 64U : 0U) | (tesla_sync_drive ? 128U : 0U) | (tesla_sync_occupant ? 256U : 0U) |
+    (tesla_sync_native_active ? 512U : 0U) | ((tesla_sync_steps != 0U) ? 1024U : 0U) | (tesla_sync_tokens << 16U);
+}
+
+bool safety_test_hyundai_stock_torque_aol_param(uint16_t param) {
+  return hyundai_canfd_stock_torque_aol_param(param);
+}
+
+// A test-only mismatched catalog must leave the Niro mirror without any TX or RX authority.
+bool safety_test_hyundai_niro_foreign_catalog(void) {
+  bool denied = false;
+#ifdef ALLOW_DEBUG
+  set_safety_hooks(SAFETY_HYUNDAI_CANFD, 1U);
+  niro_mirror.active = true;
+  const safety_config config = hyundai_canfd_init_validated(1U);
+  denied = !niro_mirror.active && (config.rx_checks_len == 0) && (config.tx_msgs_len == 0);
+  set_safety_hooks(SAFETY_SILENT, 0U);
+#endif
+  return denied;
 }
 
 // A real foreign catalog must fail closed instead of acquiring the GV60 heartbeat.
@@ -539,3 +529,73 @@ bool safety_test_honda_aol_unconfigured_sources(void) {
   honda_stock_aol_eps_index = saved;
   return current;
 }
+
+
+bool safety_test_honda_rx_capacity(unsigned int count) {
+  if ((current_safety_mode != SAFETY_NOOUTPUT) || (count > 9U)) { return false; }
+  RxCheck source[9] = {0};
+  for (unsigned int i = 0U; i < 9U; i++) { source[i].msg[0].addr = 0x100U + i; }
+  const unsigned int capacity = sizeof(honda_rx_workspace) / sizeof(honda_rx_workspace[0]);
+  const unsigned int expected = (count <= capacity) ? count : 0U;
+  const safety_config result = honda_copy_rx(source, count, (safety_config){0});
+  bool copied = (result.rx_checks == honda_rx_workspace) && (result.rx_checks_len == (int)expected);
+  for (unsigned int i = 0U; i < capacity; i++) {
+    copied &= honda_rx_workspace[i].msg[0].addr == ((i < expected) ? source[i].msg[0].addr : 0U);
+  }
+  return copied;
+}
+
+int safety_test_honda_configuration_bounds(unsigned int count, unsigned int pt_bus) {
+  if ((current_safety_mode != SAFETY_NOOUTPUT) || controls_allowed || (aol_policy != NULL) || (count > 9U)) { return -1; }
+  RxCheck source[9] = {0};
+  safety_config config = {.rx_checks = source, .rx_checks_len = (int)count};
+  const int previous_experience = alternative_experience;
+  alternative_experience = 32;
+  config = honda_stock_aol_configure(0U, false, false, pt_bus, config);
+  const int result = (honda_stock_aol_flag(HONDA_STOCK_ENABLED) ? 1 : 0) |
+    ((aol_policy != NULL) ? 2 : 0) | (config.rx_checks_len << 2);
+  alternative_experience = previous_experience;
+  set_safety_hooks(SAFETY_NOOUTPUT, 0U);
+  return result;
+}
+
+
+#ifdef ALLOW_DEBUG
+bool safety_test_subaru_long_limits_without_wheel_source(bool early) {
+  if (current_safety_mode != SAFETY_NOOUTPUT) { return false; }
+  const bool previous = subaru_early_global_torque;
+  subaru_early_global_torque = early;
+  struct SubaruLongCommandLimits out = {0};
+  const bool accepted = subaru_long_current_limits(&out);
+  subaru_early_global_torque = previous;
+  return accepted;
+}
+
+bool safety_test_subaru_speed_intersection(uint16_t upper, uint16_t throttle_min, uint16_t throttle_max) {
+  const struct SubaruLongSpeedBand bands[] = {
+    {1000U, {1000U, 2000U, 400U, 3000U}},
+    {upper, {throttle_min, throttle_max, 500U, 3200U}},
+  };
+  struct SubaruLongCommandLimits out = {0};
+  return subaru_long_speed_limits(bands, 2U, 500U, 1200U, true, 0U, SUBARU_ALPHA_SPEED_FRESHNESS_US, &out) &&
+    out.throttle_min == 1200U && out.throttle_max == 1600U && out.brake_max == 400U && out.rpm_max == 3000U;
+}
+#endif
+
+
+#ifdef ALLOW_DEBUG
+bool safety_test_hyundai_main_tracks(void) {
+  return hyundai_long_main_policy == HYUNDAI_MAIN_TRACK;
+}
+
+bool safety_test_gm_camera_brake_guard(bool admitted) {
+  safety_config config = {.tx_msgs_len = 8};
+  const bool previous = gm_volt_invalid;
+  gm_volt_invalid = false;
+  gm_configure_ascm_brake(&config, true, admitted);
+  const bool rejected = gm_volt_invalid && (config.disable_forwarding == !admitted) &&
+                        (config.tx_msgs_len == 8) && (config.tx_msgs == NULL);
+  gm_volt_invalid = previous;
+  return rejected;
+}
+#endif

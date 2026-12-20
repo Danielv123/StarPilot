@@ -137,6 +137,7 @@ class TestVision(unittest.TestCase):
           'now_boot_ns': 5_050_000_000, 'car_fingerprint': 'IONIQ6', 'drive_session': 'drive-a'}
     valid = vision_observation(decoded, **kw)
     self.assertIs(valid.kind, ObservationKind.VALID)
+    assert valid.candidate is not None
     self.assertAlmostEqual(valid.candidate.speed_mps, 24.5872, places=4)
     self.assertIs(vision_observation(decoded, receipt_mono_ns=1_020_000_000, now_mono_ns=1_030_000_000,
                                      now_boot_ns=7_000_000_001, car_fingerprint='IONIQ6',
@@ -432,6 +433,38 @@ class TestVision(unittest.TestCase):
     confirmed = Runtime(parse({'SpeedLimitController': True, 'SLCConfirmation': 1,
                                'SLCPriority1': 'Vision', 'SLCPriority2': 'Dashboard'}),
                         session_id='trial', vision_enabled=True, vision_control_qualified=True)
+    from openpilot.starpilot.speed_limits.runtime_settings import VISION_MINIMUM_KEY
+    from openpilot.starpilot.speed_limits.offset_document import MPH_TO_MPS
+
+    original_speed = evidence.speedMps
+    for minimum, speed, should_select_vision in ((0, 15, True), (20, 15, False), (20, 20, True), (20, 25, True)):
+      evidence.speedMps = speed * MPH_TO_MPS
+      filtered = Runtime(parse({'SpeedLimitController': True, 'SLCConfirmation': 1,
+                                'SLCPriority1': 'Vision', 'SLCPriority2': 'Dashboard',
+                                VISION_MINIMUM_KEY: minimum}), session_id='trial',
+                         vision_enabled=True, vision_control_qualified=True)
+      state = filtered.step(sm, cp, now_ns=2_000_000_000, now_boot_ns=6_000_000_000).message.slcState
+      self.assertEqual(state.source == 'vision', should_select_vision)
+      self.assertEqual(state.hasPending, should_select_vision)
+      self.assertEqual(filtered.vision_diagnostic.kind, ObservationKind.VALID)
+
+    evidence.speedMps = 15 * MPH_TO_MPS
+    dashboard.status = 'valid'
+    dashboard.speedMps = 15 * MPH_TO_MPS
+    dashboard.producerSessionId = 'card-a'
+    dashboard.episode = 1
+    dashboard.observedMonoTime = 1_980_000_000
+    dashboard.validUntilMonoTime = 2_200_000_000
+    sm.advance(2_000_000_000)
+    filtered = Runtime(parse({'SpeedLimitController': True, 'SLCConfirmation': 1, 'SLCPriority1': 'Vision',
+                              'SLCPriority2': 'Dashboard', VISION_MINIMUM_KEY: 20}), session_id='trial',
+                       vision_enabled=True, vision_control_qualified=True)
+    state = filtered.step(sm, cp, now_ns=2_000_000_000, now_boot_ns=6_000_000_000).message.slcState
+    self.assertEqual(state.source, 'dashboard')
+    self.assertTrue(state.hasPending)
+    dashboard.status = 'unknown'
+    evidence.speedMps = original_speed
+
     first = confirmed.step(sm, cp, now_ns=2_000_000_000, now_boot_ns=6_000_000_000)
     self.assertEqual(first.message.slcState.source, 'vision')
     self.assertTrue(first.message.slcState.hasPending)
@@ -443,12 +476,17 @@ class TestVision(unittest.TestCase):
     self.assertTrue(accepted.message.slcState.hasAccepted)
     self.assertTrue(accepted.message.slcState.hasCeiling)
     self.assertEqual(accepted.message.slcState.sourceProducerSessionId, 'camera-a')
+    assert accepted.result.ceiling is not None
     self.assertAlmostEqual(accepted.result.ceiling.speed_mps, evidence.speedMps)
     sm.advance(2_300_000_000)
     expired = confirmed.step(sm, cp, now_ns=2_300_000_000, now_boot_ns=6_300_000_000)
     self.assertTrue(expired.message.slcState.hasCeiling)
-    self.assertEqual(expired.result.acceptance.basis, 'unknown')
+    assert expired.result.acceptance is not None
+    self.assertEqual(expired.result.acceptance.basis, 'stale')
+    assert expired.result.acceptance is not None
     self.assertAlmostEqual(expired.result.acceptance.control_target_mps, evidence.speedMps)
+    assert accepted.result.acceptance is not None
+    assert expired.result.acceptance is not None
     self.assertEqual(expired.result.acceptance.state.accepted, accepted.result.acceptance.state.accepted)
     self.assertIs(confirmed.vision_diagnostic.kind, ObservationKind.STALE)
 
@@ -472,12 +510,18 @@ class TestVision(unittest.TestCase):
                                                    chosen.message.slcState.presentationId, 'accept'))
     self.assertTrue(chosen_accepted.message.slcState.hasAccepted)
     self.assertTrue(chosen_accepted.message.slcState.hasCeiling)
+    assert chosen_accepted.result.ceiling is not None
     self.assertAlmostEqual(chosen_accepted.result.ceiling.speed_mps, dashboard.speedMps)
     dashboard.status = 'unknown'
     sm.advance(2_350_000_000)
     missing = fallback.step(sm, cp, now_ns=2_350_000_000, now_boot_ns=6_350_000_000)
     self.assertTrue(missing.message.slcState.hasCeiling)
+    assert missing.result.acceptance is not None
     self.assertEqual(missing.result.acceptance.basis, 'unknown')
+    assert missing.result.acceptance is not None
     assert missing.result.acceptance.control_target_mps is not None
+    assert missing.result.acceptance is not None
     self.assertAlmostEqual(missing.result.acceptance.control_target_mps, dashboard.speedMps)
+    assert chosen_accepted.result.acceptance is not None
+    assert missing.result.acceptance is not None
     self.assertEqual(missing.result.acceptance.state.accepted, chosen_accepted.result.acceptance.state.accepted)

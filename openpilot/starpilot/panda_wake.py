@@ -36,17 +36,21 @@ class FirmwareChoice:
   hkg: bool = False
   can_only: bool = False
   tesla: bool = False
+  paired_f4: bool = False
 
   @property
   def alternate(self):
     return self.gm or self.hkg or self.can_only or self.tesla
 
   def filename(self, app_fn):
-    if not self.alternate:
+    paired = self.paired_f4 and app_fn == 'panda.bin.signed'
+    if not self.alternate and not paired:
       return app_fn
     if app_fn not in ('panda.bin.signed', 'panda_h7.bin.signed'):
       raise ValueError('Unsupported Panda for vehicle wake firmware')
     parts = ['panda_h7' if app_fn == 'panda_h7.bin.signed' else 'panda']
+    if paired:
+      parts.append('paired')
     if self.tesla:
       parts.extend(('tesla', 'wake'))
     elif self.hkg:
@@ -72,6 +76,8 @@ def startup_choice(params):
   selection = read_selection(params)
   sources = snapshot(params)
   if any(not readable or raw not in (None, b'0', b'1') for _, raw, readable in sources):
+    return FirmwareChoice()
+  if not any(raw == b'1' for _, raw, _ in sources):
     return FirmwareChoice()
   raw, readable = read_saved(params, 'CarParamsPersistent', 1_048_576)
   if not selection.readable or not selection.valid or not readable or raw is None:

@@ -1,9 +1,11 @@
 import math
 import numpy as np
 from opendbc.car import ACCEL_MAX_TAKEOFF
+from opendbc.car.toyota import enhanced_bsm
 from opendbc.car import Bus, make_tester_present_msg, rate_limit, structs, ACCELERATION_DUE_TO_GRAVITY, DT_CTRL
 from opendbc.car.lateral import apply_meas_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.carlog import carlog
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter, HighPassFilter
 from opendbc.car.common.pid import PIDController
 from opendbc.car.secoc import add_mac, build_sync_mac
@@ -11,7 +13,9 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota import (dom_defaults, prius_longitudinal, rav4h_filter, pedal, eps8_sdsu, legacy_sdsu,
                                 advert_filter, legacy_stop_timer, legacy_advert_filter)
-from opendbc.car.toyota import pedal_composite, camera_2aa_filter, prius_sdsu, prius_advert_filter
+from opendbc.car.toyota import pedal_composite, camera_2aa_filter, prius_sdsu, prius_advert_filter, radar_filter, corolla_launch
+from opendbc.car.toyota.corolla_launch import (COROLLA_FLAT_HOLD_ACCEL, COROLLA_FLAT_HOLD_PITCH, COROLLA_FLAT_HOLD_SETTLE_FRAMES,
+                                                COROLLA_LAUNCH_STEP_ACCEL)
 from opendbc.car.toyota.door_locks import DoorLocks
 from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags, TOYOTA_AUTO_HOLD_CARS, uses_toyota_auto_hold_aeb
 from opendbc.can import CANPacker
@@ -26,6 +30,10 @@ VisualAlert = structs.CarControl.HUDControl.VisualAlert
 # the down limit roughly matches the rate of ACCEL_NET, reducing PCM compensation windup
 ACCEL_WINDUP_LIMIT = 4.0 * DT_CTRL * 3  # m/s^2 / frame
 ACCEL_WINDDOWN_LIMIT = -4.0 * DT_CTRL * 3  # m/s^2 / frame
+AVALON_PEDAL_RISE_PER_FRAME = 0.12 * DT_CTRL * 2
+AVALON_PEDAL_LAUNCH_RISE_PER_FRAME = 0.36 * DT_CTRL * 2
+AVALON_PEDAL_LAUNCH_LIMIT = 0.045
+AVALON_PEDAL_MAX = 0.25
 ACCEL_PID_UNWIND = 0.03 * DT_CTRL * 3  # m/s^2 / frame
 
 MAX_PITCH_COMPENSATION = 1.5  # m/s^2
@@ -58,7 +66,10 @@ def supports_toyota_auto_hold(CP):
 
 def get_long_tune(CP, params):
   prius = prius_longitudinal.enabled(CP)
-  if prius or CP.flags & ToyotaFlags.TSS2 or dom_defaults.camry_hybrid(CP) or dom_defaults.rav4h_sdsu(CP):
+  # The generic integral gain amplifies small acceleration requests on the four-byte Sienna filter.
+  sienna_filter = (CP.carFingerprint == CAR.TOYOTA_SIENNA and not CP.flags & ToyotaFlags.GAS_INTERCEPTOR and
+                   legacy_advert_filter.enabled(CP))
+  if prius or sienna_filter or CP.flags & ToyotaFlags.TSS2 or dom_defaults.camry_hybrid(CP) or dom_defaults.rav4h_sdsu(CP):
     kiBP = [2., 5.]
     kiV = [0.5, 0.25]
   else:
@@ -75,10 +86,13 @@ class CarController(CarControllerBase):
     super().__init__(dbc_names, CP)
     self.door_locks = DoorLocks()
     self.reverse_cruise_input = None
+    self.sync_dashboard_gap = False
     self.prius_filter_input = None
     self.original_prius_sdsu = prius_sdsu.configured(CP) or prius_longitudinal.eps73_status_configured(CP)
     self.original_prius_filter = self.original_prius_sdsu or prius_advert_filter.configured(CP)
     self.pedal_input = None
+    self.avalon_pedal_ramp = CP.carFingerprint == CAR.TOYOTA_AVALON and pedal.supports_standstill_resume(CP)
+    self.last_pedal_value = 0.
     self.rav4h_filter_input = None
     self.advert_filter_input = None
     self.params = CarControllerParams(self.CP)
@@ -93,6 +107,7 @@ class CarController(CarControllerBase):
     self.legacy_stop_timer = legacy_stop_timer.enabled(CP)
     self.legacy_advert_filter = legacy_advert_filter.configured(CP)
     self.camera_twoaa_filter = camera_2aa_filter.configured(CP)
+    self.camry_se_idle_contract = radar_filter.camry_se_idle_contract(CP)
     self.permit_braking = True
     self.steer_rate_counter = 0
     self.distance_button = 0
@@ -105,6 +120,9 @@ class CarController(CarControllerBase):
 
     self.accel = 0
     self.prev_accel = 0
+    self.corolla_launch = corolla_launch.enabled(CP)
+    self.flat_hold_frames = 0
+    self.flat_hold_blocked = False
     # *** end long control state ***
 
     self.packer = CANPacker(dbc_names[Bus.pt])
@@ -113,6 +131,7 @@ class CarController(CarControllerBase):
     self.secoc_lta_message_counter = 0
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
+    self.bsm_poller = enhanced_bsm.BsmPoller() if enhanced_bsm.configured(CP) else None
     self.brake_hold_active = False
     self._brake_hold_counter = 0
 
@@ -146,7 +165,8 @@ class CarController(CarControllerBase):
 
   def update(self, CC, CS, now_nanos):
     from opendbc.car.toyota import dsu_bypass
-    bypass_long = dsu_bypass.enabled(self.CP)
+    bypass_owner = dsu_bypass.configured(self.CP)
+    bypass_long = bypass_owner and self.CP.openpilotLongitudinalControl
     _projection = self.learning_projection_observer
     if _projection is not None:
       _projection.begin(CC.actuators.torque, self.frame)
@@ -184,10 +204,6 @@ class CarController(CarControllerBase):
       CS.out.canValid and not CS.out.canTimeout and CS.out.cruiseState.available and not CS.out.accFaulted and
       not CS.out.stockAeb and not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent and not CS.out.doorOpen and
       not CS.out.seatbeltUnlatched and CS.out.gearShifter in (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport))
-    if pedal_owner:
-      hold_source_ready = hold_source_ready and bool(self.pedal_input is not None and self.pedal_input.update(now_nanos) and CS.pedal_ready)
-    if bypass_long:
-      hold_source_ready = hold_source_ready and bool(self.bypass_input is not None and self.bypass_input.update(now_nanos))
     composite_pedal = pedal_composite.configured(self.CP)
     if composite_pedal:
       filter_allowed = filter_allowed and bool(
@@ -196,11 +212,16 @@ class CarController(CarControllerBase):
         (not CS.out.brakePressed or CS.out.standstill) and
         CS.out.gearShifter in (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport))
     if pedal_owner:
-      filter_allowed = filter_allowed and bool(self.pedal_input is not None and self.pedal_input.update(now_nanos) and CS.pedal_ready)
+      pedal_ready = bool((hold_source_ready or filter_allowed) and self.pedal_input is not None and
+                         self.pedal_input.update(now_nanos) and CS.pedal_ready)
+      hold_source_ready = hold_source_ready and pedal_ready
+      filter_allowed = filter_allowed and pedal_ready
     if bypass_long:
       preference = getattr(self, 'bypass_input', None)
-      filter_allowed = filter_allowed and bool(
-        preference is not None and preference.update(now_nanos) and CS.out.canValid and not CS.out.canTimeout and
+      bypass_ready = bool((hold_source_ready or filter_allowed) and preference is not None and preference.update(now_nanos))
+      hold_source_ready = hold_source_ready and bypass_ready
+      filter_allowed = filter_allowed and bypass_ready and bool(
+        CS.out.canValid and not CS.out.canTimeout and
         CS.out.cruiseState.available and not CS.out.accFaulted and not CS.out.stockAeb and
         not CS.out.steerFaultTemporary and not CS.out.steerFaultPermanent and not CS.out.doorOpen and
         not CS.out.seatbeltUnlatched and (not CS.out.brakePressed or CS.out.standstill) and
@@ -217,7 +238,7 @@ class CarController(CarControllerBase):
     if (bypass_long or rav4h_long or pedal_owner or advert_long or original_prius_long) and not filter_allowed and CS.out.cruiseState.enabled:
       pcm_cancel_cmd = True
     lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
-    if dsu_bypass.configured(self.CP):
+    if bypass_owner:
       lat_active = lat_active and CS.out.canValid and not CS.out.canTimeout and CS.out.cruiseState.available and not (
         CS.out.steerFaultTemporary or CS.out.steerFaultPermanent or CS.out.doorOpen)
     if self.original_prius_filter:
@@ -233,6 +254,16 @@ class CarController(CarControllerBase):
     if len(CC.orientationNED) == 3:
       self.pitch.update(CC.orientationNED[1])
       self.pitch_hp.update(CC.orientationNED[1])
+    held = self.corolla_launch and CC.longActive and stopping
+    if not held:
+      self.flat_hold_frames, self.flat_hold_blocked = 0, False
+    elif CS.out.standstill and not self.flat_hold_blocked:
+      self.flat_hold_frames += 1
+    elif self.flat_hold_frames > 0:
+      self.flat_hold_frames, self.flat_hold_blocked = 0, True
+    flat_hold = (held and self.flat_hold_frames >= COROLLA_FLAT_HOLD_SETTLE_FRAMES and len(CC.orientationNED) == 3 and
+                 math.isfinite(CC.orientationNED[1]) and abs(CC.orientationNED[1]) <= COROLLA_FLAT_HOLD_PITCH and
+                 abs(self.pitch.x) <= COROLLA_FLAT_HOLD_PITCH and CS.out.canValid and not CS.out.brakePressed)
 
     # *** control msgs ***
     can_sends = []
@@ -332,6 +363,8 @@ class CarController(CarControllerBase):
     else:
       self.reset_auto_hold_state()
     if self.CP.openpilotLongitudinalControl:
+      legacy_advert_long = legacy_advert_filter.configured(self.CP)
+      legacy_rav4h_long = legacy_advert_long and self.CP.carFingerprint == CAR.TOYOTA_RAV4H
       # if user engages at a stop with foot on brake, PCM starts in a special cruise standstill mode. on resume press,
       # brakes can take a while to ramp up causing a lurch forward. prevent resume press until planner wants to move.
       # don't use CC.cruiseControl.resume since it is gated on CS.cruiseState.standstill which goes false for 3s after resume press
@@ -350,12 +383,12 @@ class CarController(CarControllerBase):
           CS.pcm_acc_status, CC.cruiseControl.resume, long_active)
         self.last_standstill = CS.out.standstill
       elif self.sdsu_hybrid or (advert_long and bool(self.CP.flags & ToyotaFlags.HYBRID) and
-                              not (legacy_advert_filter.enabled(self.CP) and self.CP.carFingerprint == CAR.TOYOTA_RAV4H)):
+                              not legacy_rav4h_long):
         # Retain the existing hybrid resume behavior while active. The shared
         # owner guard below still holds neutral when LONG or its source is lost.
         self.standstill_req = not long_active and CS.out.standstill
-      elif rav4h_long or (legacy_advert_filter.enabled(self.CP) and self.CP.carFingerprint == CAR.TOYOTA_RAV4H) or not self.CP.flags & ToyotaFlags.HYBRID.value:
-        should_resume = long_active and actuators.accel > 0 if rav4h_long or legacy_advert_filter.enabled(self.CP) else actuators.accel > 0
+      elif rav4h_long or legacy_rav4h_long or not self.CP.flags & ToyotaFlags.HYBRID.value:
+        should_resume = long_active and actuators.accel > 0 if rav4h_long or legacy_advert_long else actuators.accel > 0
         if should_resume:
           self.standstill_req = False
 
@@ -368,7 +401,7 @@ class CarController(CarControllerBase):
       if (bypass_long or rav4h_long or pedal_owner or advert_long or original_prius_long) and (not filter_allowed or not long_active and CS.out.standstill):
         self.standstill_req = True
 
-      if pedal_owner and (self.CP.carFingerprint in pedal.RADAR_PEDAL_CARS or pedal_composite.configured(self.CP)) and not long_active:
+      if pedal_owner and (self.CP.carFingerprint in pedal.RADAR_PEDAL_CARS or composite_pedal) and not long_active:
         # A radar-disable safety handoff starts with fresh native RX checks.
         # Neutral output must not request release before LONG is admitted.
         self.standstill_req = True
@@ -377,7 +410,7 @@ class CarController(CarControllerBase):
         # Press distance button until we are at the correct bar length. Only change while enabled to avoid skipping startup popup
         if self.frame % 6 == 0 and self.CP.openpilotLongitudinalControl:
           desired_distance = 4 - hud_control.leadDistanceBars
-          if CS.out.cruiseState.enabled and CS.pcm_follow_distance != desired_distance:
+          if not self.sync_dashboard_gap and CS.out.cruiseState.enabled and CS.pcm_follow_distance != desired_distance:
             self.distance_button = not self.distance_button
           else:
             self.distance_button = 0
@@ -386,8 +419,18 @@ class CarController(CarControllerBase):
         pcm_accel_cmd = actuators.accel if filter_allowed else 0.
         if (bypass_long or self.prius_longitudinal or rav4h_long or advert_long) and not long_active:
           pcm_accel_cmd = 0.
+        standstill_launch = (self.corolla_launch and long_active and CS.out.standstill and not stopping and actuators.accel > 0 and
+                             not (bypass_long or self.prius_longitudinal or rav4h_long or advert_long or pedal_owner))
+        if standstill_launch:
+          self.prev_accel = max(self.prev_accel, min(actuators.accel, COROLLA_LAUNCH_STEP_ACCEL))
+          self.long_pid.i = max(self.long_pid.i, 0.)
         if long_active:
           pcm_accel_cmd = rate_limit(pcm_accel_cmd, self.prev_accel, ACCEL_WINDDOWN_LIMIT, ACCEL_WINDUP_LIMIT)
+        if self.corolla_launch and long_active and stopping and CS.out.standstill:
+          if not flat_hold:
+            pcm_accel_cmd = min(pcm_accel_cmd, self.prev_accel)
+          elif actuators.accel > COROLLA_FLAT_HOLD_ACCEL:
+            self.long_pid.i = max(self.long_pid.i, 0.)
         self.prev_accel = pcm_accel_cmd
 
         # calculate amount of acceleration PCM should apply to reach target, given pitch.
@@ -445,15 +488,26 @@ class CarController(CarControllerBase):
           self.permit_braking, net_acceleration_request_min, stopping, long_active, CS.out.vEgo, lead)
         if pedal_owner:
           pcm_accel_cmd = dom_defaults.limit_interceptor_pcm_accel(pcm_accel_cmd, actuators.accel, stopping, CS.out.vEgo)
-          pcm_accel_cmd = dom_defaults.limit_interceptor_stopping_accel(
+          stop_accel_cmd = dom_defaults.limit_interceptor_stopping_accel(
             pcm_accel_cmd, actuators.accel, stopping, CS.out.vEgo, hud_control.leadVisible)
+          if self.avalon_pedal_ramp and long_active and stopping and not CS.out.standstill and actuators.accel < -1.2:
+            # Keep an active low-speed stop request when the comfort floor would release braking early.
+            stop_accel_cmd = min(stop_accel_cmd, max(pcm_accel_cmd, actuators.accel))
+          pcm_accel_cmd = stop_accel_cmd
         else:
           pcm_accel_cmd = prius_longitudinal.limit_no_lead_cruise_sign_flip(
             pcm_accel_cmd, actuators.accel, stopping, CS.out.vEgo, CS.out.cruiseState.speed, hud_control.leadVisible)
           if self.prius_longitudinal:
             pcm_accel_cmd = prius_longitudinal.limit_prius_stopping_accel(
               pcm_accel_cmd, actuators.accel, stopping, CS.out.vEgo, lead)
+        if self.avalon_pedal_ramp and long_active and not stopping and net_acceleration_request_min > 0. and pcm_accel_cmd > 0.:
+          # Trim positive demand when the car overshoots during the pedal-to-PCM handoff.
+          handoff_weight = float(np.interp(CS.out.vEgo * CV.MS_TO_MPH, [17., 21., 29., 35.], [0., 1., 1., 0.]))
+          overshoot = max(0., self.aego.x - actuators.accel - .10)
+          pcm_accel_cmd -= handoff_weight * min(.45, .65 * overshoot, .5 * pcm_accel_cmd)
         pcm_accel_cmd = float(np.clip(pcm_accel_cmd, self.params.ACCEL_MIN, accel_max))
+        if flat_hold and not (bypass_long or self.prius_longitudinal or rav4h_long or advert_long or pedal_owner):
+          pcm_accel_cmd = max(pcm_accel_cmd, COROLLA_FLAT_HOLD_ACCEL)
 
         if self.brake_hold_active and not uses_toyota_auto_hold_aeb(self.CP):
           pcm_accel_cmd = TOYOTA_AUTO_HOLD_ACCEL
@@ -463,11 +517,26 @@ class CarController(CarControllerBase):
         if ((bypass_long or rav4h_long or pedal_owner or advert_long or original_prius_long) and not long_active and
             not (self.brake_hold_active and not uses_toyota_auto_hold_aeb(self.CP))):
           pcm_accel_cmd = 0.
+        if original_prius_long and long_active and not pcm_cancel_cmd and getattr(self, 'prius_radar_stop_active', False):
+          pcm_accel_cmd = TOYOTA_AUTO_HOLD_ACCEL
+          self.permit_braking = True
+          self.standstill_req = CS.out.standstill or CS.out.cruiseState.standstill
         main_accel_cmd = 0. if self.CP.flags & ToyotaFlags.SECOC.value else pcm_accel_cmd
-        can_sends.append(toyotacan.create_accel_command(self.packer, main_accel_cmd, pcm_cancel_cmd, self.permit_braking, self.standstill_req, lead,
-                                                        CS.acc_type, fcw_alert, self.distance_button,
-                                                        reverse_cruise=bool(self.CP.pcmCruise and self.reverse_cruise_input is not None and
-                                                                            self.reverse_cruise_input.update())))
+        if (self.camry_se_idle_contract and CS.out.canValid and not CS.out.canTimeout and
+            not CS.out.accFaulted and not CS.out.stockAeb and CS.pcm_acc_status == 0 and not CS.out.cruiseState.enabled and
+            not CC.enabled and not CC.longActive and not pcm_cancel_cmd and not fcw_alert):
+          # Match the filter's observed neutral frame until the PCM accepts SET.
+          self.prev_accel = pcm_accel_cmd = 0.
+          can_sends.append(self.packer.make_can_msg("ACC_CONTROL", 0, {
+            "ACC_TYPE": 1,
+            "ALLOW_LONG_PRESS": 3,
+            "PERMIT_BRAKING": 1,
+          }))
+        else:
+          can_sends.append(toyotacan.create_accel_command(self.packer, main_accel_cmd, pcm_cancel_cmd, self.permit_braking, self.standstill_req, lead,
+                                                          CS.acc_type, fcw_alert, self.distance_button,
+                                                          reverse_cruise=bool(self.CP.pcmCruise and self.reverse_cruise_input is not None and
+                                                                              self.reverse_cruise_input.update())))
         if self.CP.flags & ToyotaFlags.SECOC.value:
           acc_cmd_2 = toyotacan.create_accel_command_2(self.packer, pcm_accel_cmd)
           acc_cmd_2 = add_mac(self.secoc_key,
@@ -514,6 +583,9 @@ class CarController(CarControllerBase):
     if self.frame % 20 == 0 and self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
       can_sends.append(make_tester_present_msg(0x750, 0, 0xF))
 
+    if self.bsm_poller is not None:
+      can_sends.extend(self.bsm_poller.update(CS.out, self.frame))
+
     door_command = self.door_locks.update(CS.out)
     if door_command is not None:
       from opendbc.car import CanData
@@ -527,6 +599,21 @@ class CarController(CarControllerBase):
 
     if pedal_owner and self.frame % 2 == 0:
       pedal_value = pedal.amount(self.CP, CC, CS, self.accel) if filter_allowed and not self.brake_hold_active else 0.
+      if self.avalon_pedal_ramp:
+        # Ease into throttle and keep pedal withdrawal immediate on braking or source loss.
+        rise_limit = self.last_pedal_value + AVALON_PEDAL_RISE_PER_FRAME
+        if (long_active and CS.out.standstill and not (self.standstill_req or pcm_cancel_cmd or fcw_alert) and
+            actuators.longControlState == LongCtrlState.pid and min(actuators.accel, self.accel) >= .15):
+          # Take up the initial pedal travel only after ACC requests release and positive acceleration.
+          launch_limit = min(AVALON_PEDAL_LAUNCH_LIMIT, self.last_pedal_value + AVALON_PEDAL_LAUNCH_RISE_PER_FRAME)
+          rise_limit = max(rise_limit, launch_limit)
+        if long_active and not stopping and not CS.out.standstill and pedal_value > 0.:
+          # Wheel acceleration can overshoot well before the PCM handoff.
+          overshoot = max(0., self.aego.x - actuators.accel - .10)
+          pedal_value = max(0., pedal_value - .10 * overshoot)
+        # Sustained launch demand can outrun acceleration feedback even with the rise limit.
+        pedal_value = min(pedal_value, rise_limit, AVALON_PEDAL_MAX)
+        self.last_pedal_value = pedal_value
       can_sends.append(pedal.command(self.packer, pedal_value, self.frame // 2))
     self.frame += 1
     if _projection is not None:

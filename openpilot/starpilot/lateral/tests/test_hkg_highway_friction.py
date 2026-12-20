@@ -83,6 +83,17 @@ class HKGHighwayFrictionTests(unittest.TestCase):
       self.assertEqual(controller.friction(sign * 2., 0., .39, cs, 0.),
                        get_friction(sign * 2., 0., .39, controller.torque_params))
 
+  def test_kona_se_uses_highway_friction_with_ordinary_torque_controller(self):
+    cp, controller = controller_for(CAR.HYUNDAI_KONA_EV_2023_NON_SCC, dashcamOnly=False)
+    self.assertEqual(controller.controller_mode, ControllerMode.STARPILOT)
+    self.assertEqual(controller.controller_policy, "generic")
+    self.assertFalse(cp.flags & HyundaiFlags.CANFD)
+    cs = SimpleNamespace(vEgo=65 * CV.MPH_TO_MS, steeringPressed=False)
+    self.assertLess(abs(controller.friction(.1, 0., .2, cs, .1)),
+                    abs(get_friction(.1, 0., .2, controller.torque_params)))
+    cs.vEgo = 40 * CV.MPH_TO_MS
+    self.assertEqual(controller.friction(.1, 0., .2, cs, .1), get_friction(.1, 0., .2, controller.torque_params))
+
   def test_symmetry_continuity_and_friction_bound(self):
     _, controller = controller_for()
     cap = controller.torque_params.latAccelFactor * controller.torque_params.friction
@@ -120,9 +131,9 @@ class HKGHighwayFrictionTests(unittest.TestCase):
             traces = []
             for candidate in (controller, baseline):
               values = []
-              for _ in range(100):
+              for _ in range(200):
                 candidate.update(False, cs, vm, params, False, accel / speed ** 2, False, .3)
-              for _ in range(100):
+              for _ in range(200):
                 output, _, state = candidate.update(True, cs, vm, params, False, accel / speed ** 2, False, .3)
                 values.append((output, state.desiredLateralAccel, state.desiredLateralJerk, state.p, state.i, state.f))
               traces.append(values)
@@ -154,3 +165,188 @@ class HKGHighwayFrictionTests(unittest.TestCase):
                     value = controller.friction(error, .01, threshold, cs, setpoint)
                   self.assertEqual(friction.call_args.args, (error, .01, threshold, controller.torque_params))
                   self.assertEqual(value, get_friction(error, .01, threshold, controller.torque_params))
+
+
+def test_tucson_softens_shallow_curve_feedback_in_both_cruise_modes():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    for direction in (-1., 1.):
+      assert math.isclose(policy.pid_error_context(direction, direction * .5, 13.), direction * .55)
+      for speed, demand in ((1., .5), (31., .5), (13., 1.15)):
+        assert policy.pid_error_context(direction, direction * demand, speed) == direction
+    for demand, speed, base_scale in ((.5, 19., .8875 * .58), (.9, 13., .925)):
+      assert math.isclose(policy.pid_error_context(1., demand, speed), base_scale)
+    policy.jerk_filter.x = -1.0
+    assert math.isclose(policy.pid_error_context(1., .5, 13.), .85)
+    policy.jerk_filter.x = 0.0
+    for field in ('steering_pressed', 'previous_pressed'):
+      setattr(policy, field, True)
+      assert policy.pid_error_context(1., .5, 13.) == 1.
+      setattr(policy, field, False)
+
+  _, other = controller_for(CAR.KIA_EV6, ControllerMode.STARPILOT)
+  assert other.starpilot_extension.policy.pid_error_context(1., .5, 13.) == 1.
+  _, standard = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STANDARD)
+  assert standard.starpilot_extension is None
+
+
+def test_tucson_highway_feedback_damps_large_errors_without_touching_steady_tracking():
+  _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT)
+  policy = controller.starpilot_extension.policy
+  for side in (-1., 1.):
+    assert math.isclose(policy.pid_error_context(side * .5, side * .8, 25.), side * .325 * (1. - .42 * (1.55 - .8) / (1.55 - .62)))
+    assert policy.pid_error_context(side * .1, side * .8, 25.) == side * .1
+    assert policy.pid_error_context(side * .5, side * 1.7, 25.) == side * .5
+    assert policy.pid_error_context(side * .5, side * .8, 31.) == side * .5
+    policy.jerk_filter.x = 1.5
+    assert policy.pid_error_context(side * .5, side * .8, 25.) == side * .5
+    policy.jerk_filter.x = 0.
+  for field in ('steering_pressed', 'previous_pressed'):
+    setattr(policy, field, True)
+    assert policy.pid_error_context(.5, .8, 25.) == .5
+    setattr(policy, field, False)
+
+
+def test_tucson_damps_large_shallow_turn_corrections_at_city_speeds():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    for side in (-1., 1.):
+      request = side * .55
+      speed = 12.
+      nominal = policy.output_context(side, request, 0., request, speed)
+      near = policy.output_context(side, request, 0., request - side * .1, speed)
+      moderate = policy.output_context(side, request, 0., request - side * .38, speed)
+      far = policy.output_context(side, request, 0., request - side * .6, speed)
+      assert near == nominal
+      assert math.isclose(moderate, nominal * .825)
+      assert math.isclose(far, nominal * .65)
+      for unmodified_request, unmodified_speed in ((request, 5.), (side * 1.25, speed)):
+        assert policy.output_context(side, unmodified_request, 0., unmodified_request - side, unmodified_speed) == \
+          policy.output_context(side, unmodified_request, 0., unmodified_request, unmodified_speed)
+
+
+
+def test_tucson_damps_large_road_speed_corrections_in_both_cruise_modes():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    for side in (-1., 1.):
+      def scale(speed, request, error, policy=policy, side=side):
+        return policy.output_context(side, side * request, 0., side * (request - error), speed) / side
+
+      assert math.isclose(scale(22., .7, .52) / scale(22., .7, .0), .72)
+      assert math.isclose(scale(21., .7, .34) / scale(21., .7, .0), .86)
+      for speed, request, error in ((22., .7, .1), (31., .7, .52), (22., 1.35, .52)):
+        assert scale(speed, request, error) == scale(speed, request, .0)
+      for pressed in ('steering_pressed', 'previous_pressed'):
+        setattr(policy, pressed, True)
+        assert scale(22., .7, .52) == scale(22., .7, .0)
+        setattr(policy, pressed, False)
+
+
+
+def test_tucson_reduces_wobble_feedback_without_dulling_small_corrections():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    for side in (-1., 1.):
+      assert math.isclose(policy.pid_error_context(side * .5, side * .5, 2.5), side * .39)
+      assert math.isclose(policy.pid_error_context(side * .5, side * .5, 20.), side * .5 * .925 * .58)
+      assert policy.pid_error_context(side * .1, side * .5, 2.5) == side * .1
+      assert policy.pid_error_context(side * .5, side * 1.55, 20.) == side * .5
+      assert policy.pid_error_context(side * .5, side * .5, 1.) == side * .5
+      policy.jerk_filter.x = 1.5
+      assert math.isclose(policy.pid_error_context(side * .5, side * .5, 20.), side * .5 * .925)
+      policy.jerk_filter.x = 0.
+      for field in ('steering_pressed', 'previous_pressed'):
+        setattr(policy, field, True)
+        assert policy.pid_error_context(side * .5, side * .5, 20.) == side * .5
+        setattr(policy, field, False)
+
+
+def test_tucson_reduces_shallow_turn_friction_in_both_cruise_modes():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    for side in (-1., 1.):
+      for speed, demand, expected in ((4., .3, 1.), (7., .3, .775), (23., .3, .55), (23., .575, .775), (23., .85, 1.)):
+        threshold, scale = policy.friction_context(side * demand, 0., 0., speed)
+        assert math.isclose(scale, expected)
+        for field in ('steering_pressed', 'previous_pressed'):
+          setattr(policy, field, True)
+          assert policy.friction_context(side * demand, 0., 0., speed) == (threshold, 1.)
+          setattr(policy, field, False)
+
+
+def test_tucson_damps_small_rapid_torque_corrections_without_reversing_request():
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    speed = 33.
+    unfiltered = policy.output_context(.3, .1, 0., .1, speed)
+    policy.tucson_output_active = True
+    assert policy.output_context(.3, .1, 0., .1, speed) == unfiltered
+    small_reverse = policy.output_context(-.1, .1, 0., .1, speed)
+    assert -.1 <= small_reverse <= 0.
+    assert policy.output_context(0., .1, 0., .1, speed) == 0.
+    for _ in range(200):
+      settled = policy.output_context(.3, .1, 0., .1, speed)
+    assert math.isclose(settled, unfiltered, abs_tol=1e-4)
+    assert policy.output_context(.4, 2., 0., 2., speed) < .4
+    # Extra curve damping cannot hold excess torque as the request unwinds.
+    assert policy.output_context(.2, 2., 0., 2., speed) == .2
+    assert policy.output_context(.4, 2., 1.5, 2., speed) == .4
+    assert not policy.tucson_output.initialized
+    assert policy.output_context(.4, 2.6, 0., 2.6, speed) == .4
+    assert not policy.tucson_output.initialized
+
+
+def test_tucson_stock_camera_damps_back_and_forth_corrections_on_steady_roads():
+  flags = int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC)
+  for alpha_long in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT, flags=flags,
+                                   openpilotLongitudinalControl=alpha_long, pcmCruise=not alpha_long)
+    policy = controller.starpilot_extension.policy
+    assert policy.tucson_stock_camera == (not alpha_long)
+    policy.tucson_output_active = True
+    for direction in (-1., 1.):
+      setpoint, speed = direction * .8, 24.
+      policy.future_lateral_accel = setpoint
+      settled = policy.friction_context(setpoint, 0., setpoint, speed)
+      swinging = policy.friction_context(setpoint, 0., setpoint - direction * .4, speed)
+      assert settled[0] == swinging[0]
+      # Both cases taper from the unmodified scale. At .8 the shallow taper is already active.
+      baseline = 1. - .45 * (.85 - .8) / (.85 - .30)
+      assert math.isclose(settled[1], baseline * (1. if alpha_long else 1. - .90 * (.35 / .75)))
+      assert math.isclose(swinging[1], baseline * (1. if alpha_long else .45))
+      policy.future_lateral_accel = direction * 2.8
+      assert policy.friction_context(setpoint, 0., 0., speed) == (settled[0], baseline)
+      policy.tucson_output_active = False
+      assert policy.friction_context(setpoint, 0., 0., speed) == (settled[0], baseline)
+      policy.tucson_output_active = True
+
+
+def test_tucson_stock_camera_small_output_taper():
+  flags = int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC)
+  for alpha in (False, True):
+    _, controller = controller_for(CAR.HYUNDAI_TUCSON_4TH_GEN, ControllerMode.STARPILOT, flags=flags,
+                                   openpilotLongitudinalControl=alpha, pcmCruise=not alpha)
+    policy = controller.starpilot_extension.policy
+    for direction in (-1., 1.):
+      for speed, demand, request, scale in ((24., .5, .10, .82), (12., .5, .10, 1.), (33., .5, .10, 1.),
+                                            (24., 1.8, .10, 1.), (24., .5, .50, 1.)):
+        policy.future_lateral_accel = direction * demand
+        policy.tucson_output_active = False
+        args = (direction * request, direction * demand, 0., direction * demand, speed)
+        base = policy.output_context(*args)
+        policy.tucson_output.initialized = False
+        policy.tucson_output_active = True
+        assert math.isclose(policy.output_context(*args), base * (1. if alpha else scale))

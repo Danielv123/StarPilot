@@ -1,6 +1,7 @@
+import { compile } from "../web/vendor/vue/vue.esm-browser.js"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { OnroadLayoutPage, validSnapshot, validDocument, widgetSize, clampPlacement } from "../web/js/onroad-layout.js"
+import { LayoutWidgetPreview, OnroadLayoutPage, validSnapshot, validDocument, widgetSize, clampPlacement } from "../web/js/onroad-layout.js"
 
 // Use the server's real registry so a UI gate cannot silently reject a newly exposed widget.
 const data = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
@@ -10,11 +11,24 @@ print(json.dumps(dict(document=default_document(), defaults=default_document(), 
                      revision="native", editable=True, valid=True, activeProfile="large", supportedProfiles=["large"])))
 `], { encoding: "utf8" }))
 assert.equal(validSnapshot(data), true)
-for (const version of [11, 12, 13, 14, 15]) {
-  assert.equal(validSnapshot({ ...data, document: { ...data.document, version } }), true)
-  assert.equal(validSnapshot({ ...data, defaults: { ...data.defaults, version } }), true)
-}
-for (const version of [9, 10, 16]) {
+const signalEdges = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
+import json
+from openpilot.starpilot.ui.onroad_customization import SIGNAL_SIZES, default_document, signal_size, validate_document, widget_bounds
+documents = []
+for style in SIGNAL_SIZES:
+  document = default_document()
+  placed = document['layouts']['large']['network_signal']
+  placed.update(size=style, scale=50, enabled=True, wifiName=True)
+  bounds = widget_bounds('large', 'network_signal')
+  width, height = signal_size(placed)
+  placed.update(x=bounds['x'] + bounds['width'] - width, y=bounds['y'] + bounds['height'] - height)
+  documents.append(validate_document(document))
+print(json.dumps(documents))
+`], { encoding: "utf8" }))
+for (const document of signalEdges) assert.equal(validDocument(document, data.metadata), true)
+assert.equal(validSnapshot(data), true)
+assert.equal(data.document.version, 23)
+for (const version of [9, 10, 15, 16, 17, 18, 19, 20]) {
   assert.equal(validSnapshot({ ...data, document: { ...data.document, version } }), false)
   assert.equal(validSnapshot({ ...data, defaults: { ...data.defaults, version } }), false)
 }
@@ -46,16 +60,75 @@ assert(!vm.quickSelectShelves[1].conflicts.includes('current_speed'))
 Object.assign(vm.layout.current_speed, {x:50, y:730})
 assert.equal(vm.quickSelectBlocked, true)
 vm.state.draft = structuredClone(data.document)
+assert.equal(vm.state.draft.centerSpeedDisplay ?? false, false)
+assert.equal(vm.state.draft.hideCurrentSpeed ?? false, false)
+assert.doesNotMatch(OnroadLayoutPage.template, /Hide Current speed/)
+assert.match(OnroadLayoutPage.template, /v-if="selectedWidget\.kind === 'current_speed'" class="gx-layout__favorite-display"/)
+const layoutsBeforeHide = JSON.parse(JSON.stringify(vm.layout))
+vm.state.selected = 'current_speed'
+const oldSpeed = { horizon: true, visible: true, displayMode: 'both', offsetX: 4, offsetY: 7, width: 400, height: 190, ink: [0, 0, 400, 190] }
+const speedArt = { url: 'preview', sprites: { sprites: { current_speed: oldSpeed } } }
+const previousArt = vm.state.art
+vm.state.art = speedArt
+assert.deepEqual(vm.speedOutline(), { x: 2, y: 5, width: 404, height: 194 })
+vm.setSpeedDisplay('max')
+const maxWidget = vm.renderWidgets.find(widget => widget.id === 'current_speed')
+assert.deepEqual(maxWidget.outline, { x: 2 - 296, y: 5 - 23, width: 404, height: 194 })
+assert.deepEqual(maxWidget.hitBands, [maxWidget.outline])
+const pendingSpeed = LayoutWidgetPreview.computed.sprite.call({ widget: maxWidget, sheet: LayoutWidgetPreview.computed.sheet.call({ art: speedArt }) })
+assert.equal(vm.layout.current_speed.x + pendingSpeed.offsetX, layoutsBeforeHide.current_speed.x + 4)
+assert.equal(vm.layout.current_speed.y + pendingSpeed.offsetY, layoutsBeforeHide.current_speed.y + 7)
+vm.state.art = previousArt
+assert.equal(vm.state.draft.hideCurrentSpeed, true)
+const { current_speed: speedBeforeHide, ...othersBeforeHide } = layoutsBeforeHide
+const { current_speed: speedAfterHide, ...othersAfterHide } = vm.layout
+assert.deepEqual(othersAfterHide, othersBeforeHide)
+assert.deepEqual([speedAfterHide.x, speedAfterHide.y, ...vm.selectedSize], [speedBeforeHide.x + 296, speedBeforeHide.y + 23, 180, 110])
+assert.equal(validDocument(vm.state.draft, data.metadata), true)
+vm.setSpeedDisplay('speed')
+assert.deepEqual([vm.layout.current_speed.x, vm.layout.current_speed.y, ...vm.selectedSize], [speedBeforeHide.x, speedBeforeHide.y, 360, 220])
+vm.setSpeedDisplay('both')
+assert.deepEqual(vm.layout, layoutsBeforeHide)
+vm.layout.current_speed.scale = 150
+const scaledStart = [vm.layout.current_speed.x, vm.layout.current_speed.y]
+for (const choice of ['max', 'both', 'speed', 'both', 'max', 'both']) {
+  const before = { ...vm.layout.current_speed }
+  const sprite = { ...oldSpeed, displayMode: vm.speedDisplay }
+  vm.setSpeedDisplay(choice)
+  const widget = vm.renderWidgets.find(item => item.id === 'current_speed')
+  const art = { url: 'preview', sprites: { sprites: { current_speed: sprite } } }
+  const pending = LayoutWidgetPreview.computed.sprite.call({ widget, sheet: LayoutWidgetPreview.computed.sheet.call({ art }) })
+  assert.equal(vm.layout.current_speed.x + pending.offsetX, before.x + sprite.offsetX)
+  assert.equal(vm.layout.current_speed.y + pending.offsetY, before.y + sprite.offsetY)
+}
+assert.deepEqual([vm.layout.current_speed.x, vm.layout.current_speed.y], scaledStart)
+while (vm.canUndo) vm.undo()
+vm.setSpeedDisplay('max')
+assert.equal(validDocument({ ...vm.state.draft, hideCurrentSpeed: 1 }, data.metadata), false)
+vm.undo()
+assert.equal(vm.state.draft.hideCurrentSpeed ?? false, false)
+vm.state.profile = 'compact'
+vm.setSpeedDisplay('max')
+assert.equal(vm.state.draft.hideCurrentSpeed ?? false, false)
+vm.state.profile = 'large'
 const savedLayouts = JSON.parse(JSON.stringify(vm.state.draft.layouts))
-vm.setReduceMotion(true)
+vm.setBigDisplayPreference('reduceMotion', true)
+vm.setBigDisplayPreference('centerSpeedDisplay', true)
+assert.equal(vm.state.draft.centerSpeedDisplay, true)
 assert.equal(vm.state.draft.reduceMotion, true)
 vm.state.profile = 'compact'
-vm.setReduceMotion(false)
+vm.setBigDisplayPreference('reduceMotion', false)
+vm.setBigDisplayPreference('centerSpeedDisplay', false)
+assert.equal(vm.state.draft.centerSpeedDisplay, true)
 assert.equal(vm.state.draft.reduceMotion, true)
 vm.state.profile = 'large'
+savedLayouts.large.current_speed.x = 640
 assert.deepEqual(vm.state.draft.layouts, savedLayouts)
 assert.equal(validDocument(vm.state.draft, data.metadata), true)
+assert.equal(validDocument({...vm.state.draft, centerSpeedDisplay: 'true'}, data.metadata), false)
 assert.equal(validDocument({...vm.state.draft, reduceMotion: 'true'}, data.metadata), false)
+assert.equal(validDocument({...vm.state.draft, mapNorthUp: true}, data.metadata), true)
+assert.equal(validDocument({...vm.state.draft, mapNorthUp: 'true'}, data.metadata), false)
 const malformedShelves = structuredClone(data)
 malformedShelves.metadata.profiles.large.quickSelectShelves[0].width = NaN
 assert.equal(validSnapshot(malformedShelves), false)
@@ -91,41 +164,90 @@ assert.equal(vm.layout.nav_map.enabled, true)
 assert.equal(vm.layout.nav_map.opacity, 35)
 assert.equal(validSnapshot({ ...data, document: vm.state.draft }), true)
 
-// Use actual native geometry for source attachment, bounds, and the transient timer.
-assert.deepEqual(data.metadata.profiles.large.widgets.cruise_limits.sourcesExtent, {inline:114, card:122, actionGap:8})
+// Use actual native geometry for source growth, bounds, and the transient timer.
+assert.deepEqual(data.metadata.profiles.large.widgets.cruise_limits.sourcesExtent, {inline:76, card:84})
 vm.state.draft = structuredClone(data.document)
 vm.state.selected = "cruise_limits"
+assert.equal(vm.profile.widgets.cruise_limits.sizes, undefined)
+assert.equal(vm.layout.cruise_limits.opacity, 0)
+assert.equal(vm.layout.cruise_limits.scale, 100)
+vm.opacityInput({ target: { value: "55" } })
+assert.equal(vm.layout.cruise_limits.opacity, 55)
+assert.equal(validDocument(vm.state.draft, data.metadata), true)
+vm.layout.torque_bar.enabled = false
+for (const scale of [50, 75, 100, 125, 150]) {
+  vm.scaleInput({ target: { value: String(scale) } })
+  assert.deepEqual(widgetSize(vm.profile.widgets.cruise_limits, vm.layout.cruise_limits),
+    [Math.round(240 * scale / 100), Math.round(252 * scale / 100)])
+  assert.equal(validDocument(vm.state.draft, data.metadata), true)
+}
+vm.layout.torque_bar.enabled = true
+vm.scaleInput({ target: { value: "100" } })
+vm.opacityInput({ target: { value: "0" } })
 vm.setSpeedSources("speedSources", true)
-assert.equal(vm.layout.speed_limit_actions.y, 449)
 vm.setSpeedSources("speedSourcesCard", true)
-assert.equal(vm.layout.speed_limit_actions.y, 457)
+assert.equal(vm.layout.cruise_limits.y, data.defaults.layouts.large.cruise_limits.y)
+vm.scaleInput({ target: { value: "75" } })
+assert.deepEqual(widgetSize(vm.profile.widgets.cruise_limits, vm.layout.cruise_limits),
+  [Math.round(240 * 0.75), Math.round((252 + 84) * 0.75)])
+vm.scaleInput({ target: { value: "100" } })
 vm.setSpeedSources("speedSources", false)
-assert.equal(vm.layout.speed_limit_actions.y, 325)
 const overlapping = structuredClone(data.document)
-overlapping.layouts.large.cruise_limits.y = 550
+overlapping.layouts.large.cruise_limits.x = 500
+overlapping.layouts.large.cruise_limits.y = 570
 assert.equal(validDocument(overlapping, data.metadata), false)
-// Disable torque while testing source attachment at the lower screen edge.
+// Disable torque while testing sources at the lower screen edge.
 vm.layout.torque_bar.enabled = false
 vm.layout.cruise_limits.x = 1300
-vm.layout.speed_limit_actions.x = 1324
-vm.layout.cruise_limits.y = 690
-vm.layout.speed_limit_actions.y = 940
+vm.layout.cruise_limits.y = 740
 vm.setSpeedSources("speedSources", true)
-assert.equal(vm.layout.cruise_limits.y, 500)
-assert.equal(vm.layout.speed_limit_actions.y, 882)
+assert.equal(vm.layout.cruise_limits.y, 1050 - vm.profile.widgets.cruise_limits.height)
 assert.equal(validDocument(vm.state.draft, data.metadata), true)
-const beyondNewPromptWidth = JSON.parse(JSON.stringify(vm.state.draft))
-beyondNewPromptWidth.layouts.large.cruise_limits.x = 1430
-assert.equal(validDocument(beyondNewPromptWidth, data.metadata), false)
-
-Object.assign(vm.layout.speed_limit_actions, {x:600, y:500})
+const beyondCardWidth = JSON.parse(JSON.stringify(vm.state.draft))
+beyondCardWidth.layouts.large.cruise_limits.x = 1900
+assert.equal(validDocument(beyondCardWidth, data.metadata), false)
 vm.setSpeedSources("speedSources", false)
-assert.deepEqual([vm.layout.speed_limit_actions.x, vm.layout.speed_limit_actions.y], [600, 500])
+const signal = vm.profile.widgets.network_signal, signalBounds = signal.bounds || vm.profile.bounds
+assert.equal(signal.label, "Connections")
+vm.layout.network_signal.enabled = true
+vm.state.selected = "network_signal"
+vm.setWidgetSize("horizontal")
+assert.deepEqual(widgetSize(signal, vm.layout.network_signal), signal.sizes.horizontal)
+assert.ok(vm.layout.network_signal.x + signal.sizes.horizontal[0] <= signalBounds.x + signalBounds.width)
+assert.equal(validDocument(vm.state.draft, data.metadata), true)
+vm.setWidgetSize("vertical")
+assert.deepEqual(widgetSize(signal, vm.layout.network_signal), signal.sizes.vertical)
+// Every style shrinks from full size down to 30%; growing back pulls it inside the screen.
+assert.deepEqual(signal.scale, {min: 30, max: 100, default: 100})
+assert.equal(vm.layout.network_signal.scale, 100)
+assert.equal(vm.layout.network_signal.bluetooth, true)
+vm.setWidgetToggle("bluetooth", "Off")
+assert.equal(vm.layout.network_signal.bluetooth, false)
+vm.setWidgetToggle("bluetooth", "On")
+assert.equal(vm.layout.network_signal.bluetooth, true)
+for (const style of ["ring", "horizontal", "vertical"]) {
+  vm.setWidgetSize(style)
+  for (const scale of [30, 50, 100]) {
+    vm.scaleInput({ target: { value: String(scale) } })
+    assert.deepEqual(widgetSize(signal, vm.layout.network_signal), signal.sizes[style].map(side => Math.round(side * scale / 100)))
+    assert.equal(validDocument(vm.state.draft, data.metadata), true)
+  }
+}
+vm.scaleInput({ target: { value: "30" } })
+vm.scaleInput({ target: { value: "25" } })
+assert.equal(vm.layout.network_signal.scale, 30)
+vm.layout.network_signal.x = signalBounds.x + signalBounds.width - widgetSize(signal, vm.layout.network_signal)[0]
+vm.scaleInput({ target: { value: "100" } })
+assert.ok(vm.layout.network_signal.x + signal.sizes.vertical[0] <= signalBounds.x + signalBounds.width)
+assert.equal(validDocument(vm.state.draft, data.metadata), true)
+const badScale = JSON.parse(JSON.stringify(vm.state.draft))
+badScale.layouts.large.network_signal.scale = 20
+assert.equal(validDocument(badScale, data.metadata), false)
 vm.state.profile = "compact"
 vm.add("stopped_timer")
 assert.equal(vm.layout.stopped_timer.enabled, true)
 assert.equal(validDocument(vm.state.draft, data.metadata), true)
-assert.deepEqual(clampPlacement(vm.profile, "speed_limit_actions", 146, 44, vm.layout), {x:146, y:44})
+assert.deepEqual(clampPlacement(vm.profile, "steering_wheel", 146, 44, vm.layout), {x:146, y:44})
 console.log("Native Big widgets: real metadata, optional add/move/remove, map resize/opacity and undo passed")
 
 // C4 has the same independent native navigation switch; StarPort is another document.
@@ -137,3 +259,20 @@ assert.equal(compact.document.layouts.compact.nav_card.enabled, true)
 compact.document.layouts.compact.nav_card.enabled = false
 assert.equal(validDocument(compact.document, compact.metadata), true)
 assert.equal(compact.document.layouts.large.nav_card.enabled, true)
+
+// Exercise the rendered fallback, not just the stored toggle value.
+const renderSignal = compile(LayoutWidgetPreview.template, { decodeEntities: value => value.replaceAll("&amp;", "&") })
+function previewText(node) {
+  if (!node || typeof node !== "object") return ""
+  if (Array.isArray(node)) return node.map(previewText).join(" ")
+  return typeof node.children === "string" ? node.children : previewText(node.children)
+}
+for (const size of ["ring", "horizontal", "vertical"]) {
+  for (const bluetooth of [true, false]) {
+    const tree = renderSignal({ widget: { kind: "network_signal", size, width: 268, height: 196, bluetooth },
+      palette: {}, profile: "large", scene: "engaged", sprite: null, native: false }, [])
+    const text = previewText(tree)
+    assert.equal(text.includes("iPhone 15"), bluetooth, `${size} Bluetooth preview follows the toggle`)
+    if (!bluetooth) assert(!text.includes("Connected") && !text.includes("AirPods"))
+  }
+}

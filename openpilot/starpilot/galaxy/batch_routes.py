@@ -1,5 +1,7 @@
 """Galaxy stored-record, layout-preview and drive-state HTTP routes."""
 
+import hashlib
+
 from openpilot.starpilot.galaxy.crash_reports import CrashChanged, CrashMissing, CrashUnavailable
 from openpilot.starpilot.galaxy.settings import SettingsChanged, SettingsUnavailable
 from openpilot.starpilot.galaxy.sentry_events import ID as SENTRY_EVENT_ID, SentryEventsUnavailable
@@ -94,9 +96,10 @@ def preview_layout(self, payload, projection_layout_owner, layout_owner, layout_
   except (ValueError, TypeError, OverflowError, RecursionError):
     self.json(400, {'error': 'Invalid layout document'})
     return
+  park_required = {'code': 'park_required', 'error': 'Shift into Park to preview this layout'}
   try:
     if not layout_owner().parked():
-      self.json(403, {'error': 'Turn off the vehicle to preview this layout'})
+      self.json(403, park_required)
       return
     image = request_preview({'document': document, 'profile': payload['profile'], 'scene': payload['scene'],
                              **({'art': payload['art']} if 'art' in payload else {})},
@@ -104,10 +107,15 @@ def preview_layout(self, payload, projection_layout_owner, layout_owner, layout_
     if self.settings_session() != identity:
       self.json(401, {'error': 'Sign in to Galaxy'})
     elif not layout_owner().parked():
-      self.json(403, {'error': 'Turn off the vehicle to preview this layout'})
+      self.json(403, park_required)
     else:
       headers, cache = {}, None
       if payload.get('art') is True:
+        digest = hashlib.sha256(image).hexdigest()
+        if self.headers.get('X-Widget-Digest') == digest:
+          self.respond(204, b'', cache_control='no-store')
+          return
+        headers['X-Widget-Digest'] = digest
         # Proxies that re-encode PNGs drop the tEXt chunk, so the sprite sheet also rides in a header.
         header = widget_art_header(image)
         if header:
@@ -115,7 +123,7 @@ def preview_layout(self, payload, projection_layout_owner, layout_owner, layout_
         cache = 'no-store, no-transform'
       self.respond(200, image, 'image/png', asset_headers=headers or None, cache_control=cache)
   except PreviewDenied:
-    self.json(403, {'error': 'Turn off the vehicle to preview this layout'})
+    self.json(403, park_required)
   except PreviewBusy:
     self.json(429, {'error': 'Preview is busy; try again shortly'})
   except (PreviewInvalid, PreviewUnavailable, OSError, RuntimeError):

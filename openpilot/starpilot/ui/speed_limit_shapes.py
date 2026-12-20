@@ -1,8 +1,10 @@
 """One cached atlas for transparent speed signs, buttons, arrows and wheel cues."""
 
+from functools import lru_cache
 from pathlib import Path
 
 from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.onroad_widget_style import roundness_for
 
 
 ATLAS_PATH = Path(__file__).with_name('assets') / 'speed_limit_shapes.png'
@@ -18,7 +20,19 @@ SPRITES = {
 SPRITE_DENSITIES = {name: 2 for name in SPRITES if name.startswith('button') or name in ('arrow_compact', 'wheel_plus', 'wheel_minus')}
 
 
+@lru_cache(maxsize=4)
+def _outline_strips(scale, width_scale):
+  # Small UI software path. Keep a transparent sampling margin around the atlas ink.
+  x, y, w, h = SPRITES['outline']
+  sx = scale * width_scale
+  return tuple((rl.Rectangle(x + left, y + top, width, height),
+                rl.Vector2((w / 2 - left) * sx, (h / 2 - top) * scale), width * sx, height * scale)
+               for left, top, width, height in ((4, 4, 128, 8), (4, 140, 128, 8), (4, 12, 6, 128), (126, 12, 6, 128)))
+
+
 class SpeedLimitShapes:
+  split_outline = False
+
   def __init__(self, scale=1, *, headless_context=False):
     self.scale = scale
     self._headless_context = headless_context
@@ -51,6 +65,11 @@ class SpeedLimitShapes:
 
   def _draw(self, name, x, y, color, rotation=0, *, scale=None, width_scale=1):
     self._load()
+    assert self.texture is not None
+    if name == 'outline' and self.split_outline:
+      for strip, offset, width, height in _outline_strips(self.scale if scale is None else scale, width_scale):
+        rl.draw_texture_pro(self.texture, strip, rl.Rectangle(x, y, width, height), offset, rotation, color)
+      return
     source = self.sources[name]
     origin = self.origins[name] if scale is None else rl.Vector2(source.width * scale / SPRITE_DENSITIES.get(name, 1) / 2,
                                                                source.height * scale / SPRITE_DENSITIES.get(name, 1) / 2)
@@ -90,7 +109,23 @@ class SpeedLimitShapes:
     rl.draw_ring(center, 61 * s, 67.5 * s, 0, 360, 96, rl.Color(6, 14, 10, 230))
     rl.draw_ring(center, 62 * s, 66.5 * s, 0, 360, 96, color)
 
-  def button(self, x, y, color, *, profile, scale, pressed=False):
+  def button(self, x, y, color, *, profile, scale, pressed=False, width=None, height=None, filled=False, contour=True):
+    if width is not None and height is not None:
+      stroke = ((4.2 if not contour else 4.5) if pressed else (3.0 if not contour else 3.5)) * scale
+      contour_w = 1.4 * scale if contour else 0.
+      inset = stroke / 2 + contour_w + 1.5 * scale
+      rec = rl.Rectangle(x - width / 2 + inset, y - height / 2 + inset,
+                         max(1, width - 2 * inset), max(1, height - 2 * inset))
+      radius = (16 if not contour else 22 if min(width, height) >= 130 * scale else 18) * scale
+      roundness = roundness_for(rec, radius)
+      if pressed or filled:
+        fill_alpha = round(color.a * (0.26 if pressed else 0.11))
+        rl.draw_rectangle_rounded(rec, roundness, 16, rl.Color(color.r, color.g, color.b, fill_alpha))
+      if contour:
+        outer = rl.Rectangle(rec.x - contour_w, rec.y - contour_w, rec.width + 2 * contour_w, rec.height + 2 * contour_w)
+        rl.draw_rectangle_rounded_lines_ex(outer, roundness, 16, stroke + 2 * contour_w, rl.Color(6, 14, 10, round(color.a * 0.9)))
+      rl.draw_rectangle_rounded_lines_ex(rec, roundness, 16, stroke, color)
+      return
     self._draw(f'button_{profile}' + ('_pressed' if pressed else ''), x, y, color, scale=scale)
 
   def arrow(self, size, x, y, direction, color, *, scale=None):

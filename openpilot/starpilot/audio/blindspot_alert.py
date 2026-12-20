@@ -1,12 +1,12 @@
 """Optional blind-spot presentation; never changes lane-change or control authority."""
 
-KEYS = ("LoudBlindspotAlert", "LoudBlindspotAlertWhenDisengaged")
+KEYS = ("LoudBlindspotAlert", "LoudBlindspotAlertWhenDisengaged", "LoudBlindspotAlertMuteAtStandstill")
 ALERT_TYPE = "blindSpotAdvisory/warning"
 EVENT_TYPE = "blindSpotAdvisory"
 
 
 def blindspot_alert(cs, sm, *, loud: bool, without_lateral: bool, lane_change_blocked: bool, now_ns: int,
-                    car_ns: int, car_valid: bool):
+                    car_ns: int, car_valid: bool, mute_at_standstill: bool = False, side_detector_only: bool = False):
   if not loud and not without_lateral:
     return None
   try:
@@ -21,15 +21,17 @@ def blindspot_alert(cs, sm, *, loud: bool, without_lateral: bool, lane_change_bl
       return None
     matching_signal = (bool(cs.leftBlinker) != bool(cs.rightBlinker) and
                        (cs.leftBlinker and cs.leftBlindspot or cs.rightBlinker and cs.rightBlindspot))
-    if not (loud and lane_change_blocked or
-            without_lateral and not sm['carControl'].latActive and matching_signal):
+    standstill = bool(getattr(cs, 'standstill', False) or float(getattr(cs, 'vEgo', 1.0)) < 0.5)
+    lateral_active = sm['carControl'].latActive
+    unmuted = not (mute_at_standstill and standstill)
+    signal_warning = (lane_change_blocked or unmuted) if side_detector_only else lateral_active
+    if not matching_signal or not (loud and signal_warning or without_lateral and not lateral_active and unmuted):
       return None
   except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
     return None
   from openpilot.selfdrive.selfdrived.events import Alert, AlertSize, AlertStatus, AudibleAlert, Priority, VisualAlert
   alert = Alert("Car Detected in Blindspot", "", AlertStatus.userPrompt, AlertSize.small,
-                Priority.LOW, VisualAlert.none, AudibleAlert.warningSoft, .1)
-  # Independent of engagement's WARNING filter so the parked/offroad checks,
-  # not lateral activation, determine eligibility for this optional advisory.
+                Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .1)
+  # Keep the advisory eligible for delivery while steering assistance is off.
   alert.alert_type, alert.event_type = ALERT_TYPE, EVENT_TYPE
   return alert

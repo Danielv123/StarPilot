@@ -3,21 +3,18 @@ import { LayoutPreviewFeed, PREVIEW_SCENES, sceneHidesWidget } from "../web/js/l
 
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() }
 const document = { version: 1, palette: { text: "#FFFFFFFF" }, layouts: { large: {}, compact: {} } }
+const parkRequired = { code: "park_required", error: "Shift into Park to preview this layout" }
 
-const signLayout = { speed_limit: { x: 160, y: 80, enabled: true }, speed_limit_actions: { x: 16, y: 20, enabled: true } }
-const signWidgets = { speed_limit: { width: 264, height: 82, visualInsetTop: 12 }, speed_limit_actions: { width: 440, height: 52 } }
+const signLayout = { speed_limit: { x: 160, y: 80, enabled: true } }
+const signWidgets = { speed_limit: { width: 264, height: 82, visualInsetTop: 12 } }
 assert.equal(sceneHidesWidget('slc_pending', 'compact', 'speed_limit', signLayout, signWidgets), false, 'The chooser belongs to the sign and must not hide it')
 assert.equal(sceneHidesWidget('engaged', 'compact', 'speed_limit', signLayout, signWidgets), false)
-for (const scene of ['slc_pending', 'slc_max', 'slc_retained']) {
-  for (const profile of ['large', 'compact'])
-    assert.equal(sceneHidesWidget(scene, profile, 'speed_limit_actions'), true)
+for (const scene of ['slc_pending', 'slc_max', 'slc_retained'])
   assert.equal(sceneHidesWidget(scene, 'compact', 'speed_limit', signLayout, signWidgets), false)
-}
-assert.equal(sceneHidesWidget('slc_equal', 'compact', 'speed_limit_actions'), true)
 assert.equal(sceneHidesWidget('slc_pending', 'compact', 'speed_limit', signLayout,
   { ...signWidgets, speed_limit: { ...signWidgets.speed_limit, visualInsetTop: 0 } }), false)
-const restoredLayout = { speed_limit: {x:330, y:20, enabled:true}, speed_limit_actions: {x:128, y:186, enabled:true} }
-const restoredWidgets = { speed_limit: {width:118, height:132}, speed_limit_actions: {width:348, height:54} }
+const restoredLayout = { speed_limit: {x:330, y:20, enabled:true} }
+const restoredWidgets = { speed_limit: {width:118, height:132} }
 assert.equal(sceneHidesWidget('slc_pending', 'compact', 'speed_limit', restoredLayout, restoredWidgets), false)
 assert.equal(sceneHidesWidget('slc_pending', 'compact', 'speed_limit', {
   ...restoredLayout, speed_limit: {...restoredLayout.speed_limit, y:60}
@@ -31,9 +28,9 @@ function fixture() {
     later: (fn) => { timers.set(++next, fn); return next }, cancelTimer: (id) => timers.delete(id),
     urls: { createObjectURL: () => `blob:${++created}`, revokeObjectURL: (url) => revoked.push(url) } })
   const tick = () => { const [id, fn] = [...timers.entries()].at(-1); timers.delete(id); fn() }
-  const reply = async (index, status = 200, type = "image/png") => {
+  const reply = async (index, status = 200, type = "image/png", detail = null) => {
     requests[index].resolve({ ok: status === 200, status, headers: { get: () => type },
-      blob: async () => ({ size: 1024 }) }); await flush()
+      blob: async () => ({ size: 1024 }), json: async () => detail }); await flush()
   }
   return { feed, requests, updates, timers, revoked, tick, reply, get unauthorized() { return unauthorized } }
 }
@@ -41,7 +38,7 @@ function fixture() {
 assert.deepEqual(PREVIEW_SCENES.map(({ id }) => id), ["general", "engaged", "aol", "long_only", "experimental", "braking", "stopped",
   "cem_stop_light", "cem_lead", "cem_curve", "slc_notice", "slc_pending", "slc_max", "slc_equal",
   "slc_pedal", "slc_retained", "slc_disengaged", "slc_unavailable", "slc_display"])
-assert.equal(PREVIEW_SCENES.find(({ id }) => id === "experimental").label, "Manual experimental")
+assert.equal(PREVIEW_SCENES.find(({ id }) => id === "experimental").label, "End to End")
 for (const scene of ["general", "cem_stop_light", "cem_lead", "cem_curve", "slc_notice", "slc_pending", "slc_max", "slc_equal",
   "slc_pedal", "slc_retained", "slc_disengaged", "slc_unavailable", "slc_display"]) {
   const cem = fixture()
@@ -100,10 +97,15 @@ assert.equal(failure.updates.at(-1).status, "ready")
 failure.feed.update(document, "large", "braking"); failure.tick(); await failure.reply(2, 200, "text/html")
 assert.equal(failure.updates.at(-1).status, "unavailable")
 assert.deepEqual(failure.revoked, [])
-for (const [status, message] of [[403, /Turn off the vehicle to preview/], [429, /busy/]]) {
+for (const [status, detail, message, denied] of [
+  [403, parkRequired, /Shift into Park to preview/, true],
+  [403, { error: "Invalid origin" }, /Invalid origin/, false],
+  [429, null, /busy/, false],
+]) {
   failure.feed.update(document, "large", "engaged"); failure.tick()
-  await failure.reply(failure.requests.length - 1, status)
+  await failure.reply(failure.requests.length - 1, status, "application/json", detail)
   assert.match(failure.updates.at(-1).error, message)
+  assert.equal(failure.updates.at(-1).denied, denied)
 }
 
 const auth = fixture()
@@ -132,7 +134,30 @@ backdrop.feed.update(moved, "large", "aol", false, { palette: document.palette }
 assert.equal(backdrop.timers.size, 0)
 backdrop.feed.update(moved, "large", "braking", false, { palette: document.palette })
 assert.equal(backdrop.timers.size, 1)
+backdrop.tick()
+await backdrop.reply(1)
+assert.deepEqual([backdrop.updates.at(-1).scene, backdrop.updates.at(-1).profile], ["braking", "large"])
+const aolScreen = backdrop.feed.artCache.get("large\naol").url
+backdrop.feed.update(moved, "large", "aol", false, { palette: document.palette })
+assert.equal(backdrop.timers.size, 0, "returning to a scene reuses its screen")
+assert.equal(backdrop.requests.length, 2)
+assert.equal(backdrop.updates.findLast(update => update.url !== undefined).url, aolScreen)
+assert.equal(backdrop.updates.at(-1).status, "ready")
+backdrop.feed.start()
+assert.ok(backdrop.feed.artCache.has("large\nbraking"), "restarting keeps the screens")
+backdrop.feed.update(moved, "large", "engaged")
+backdrop.tick()
+await backdrop.reply(2, 403, "application/json", parkRequired)
+assert.equal(backdrop.updates.at(-1).denied, true)
+assert.equal(backdrop.feed.currentUrl, null)
+assert.equal(backdrop.feed.artCache.size, 0)
+backdrop.tick()
+backdrop.tick()
+await backdrop.reply(3)
+assert.equal(backdrop.updates.at(-1).denied, false)
+assert.equal(backdrop.updates.at(-1).status, "ready")
 backdrop.feed.stop()
+assert.equal(backdrop.feed.artCache.size, 0)
 
 const late = fixture()
 late.feed.start(); late.feed.update(document, "large", "engaged"); late.tick(); late.feed.stop(); await late.reply(0)

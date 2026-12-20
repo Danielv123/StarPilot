@@ -73,6 +73,7 @@ class CardIntentTests(unittest.TestCase):
     sm.seen = dict.fromkeys(services, True)
     sm.logMonoTime = dict.fromkeys(services, now)
     sd = SelfdriveD.__new__(SelfdriveD)
+    sd.requested_experimental_mode = False
     sd.CP = cp.as_reader()
     sd.initialized, sd.enabled, sd.active = True, True, True
     sd.aol_replay, sd.axis_transport_required = True, True
@@ -82,6 +83,8 @@ class CardIntentTests(unittest.TestCase):
     sd.aol_authority_lost = False
     sd.aol_settings = None
     sd.events, sd.state_machine = Events(), StateMachine()
+    sd.events_prev = []
+    sd.CS_prev = car_state()
     sd.state_machine.state = log.SelfdriveState.OpenpilotState.enabled
 
     def step(*, pressed=True, case=None, extra=None):
@@ -111,13 +114,13 @@ class CardIntentTests(unittest.TestCase):
     with mock.patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', return_value=now), \
          mock.patch.object(sd, 'sm', sm, create=True), mock.patch.object(sd, 'data_sample', side_effect=lambda: sample_car_state(sd, state, now)), \
          mock.patch.object(sd, 'update_events'), mock.patch.object(sd, 'update_alerts'), \
-         mock.patch.object(sd, 'update_conditional_mode'), mock.patch.object(sd, 'publish_selfdriveState'), mock.patch.object(sd, 'publish_axis_proof'), \
+         mock.patch.object(sd, 'publish_selfdriveState'), mock.patch.object(sd, 'publish_axis_proof'), \
          mock.patch('openpilot.selfdrive.selfdrived.selfdrived.aol_no_entry', wraps=aol_no_entry) as veto:
       for pressed in (True, False, None):
         retained = step(pressed=pressed)
         self.assertTrue(retained.desired_lateral and retained.lateral_active)
         self.assertFalse(sd.enabled or sd.active or retained.desired_longitudinal or retained.longitudinal_active)
-        self.assertTrue(veto.call_args.kwargs['allow_lateral_cancel'])
+        self.assertEqual(veto.call_args.kwargs['allow_lateral_cancel'], pressed is not None)
         if pressed is not None:
           self.assertIn(cancel, sd.events.names)
       self.assertTrue(aol_no_entry([cancel], state, paddle_only_cancel=False))
@@ -181,6 +184,7 @@ class CardIntentTests(unittest.TestCase):
     sm.valid = sm.alive = sm.seen = dict.fromkeys(services, True)
     sm.logMonoTime = dict.fromkeys(services, now)
     sd = SelfdriveD.__new__(SelfdriveD)
+    sd.requested_experimental_mode = False
     sd.CP = cp
     sd.initialized, sd.enabled, sd.active = True, False, False
     sd.aol_replay, sd.axis_transport_required = True, True
@@ -190,6 +194,8 @@ class CardIntentTests(unittest.TestCase):
     sd.aol_authority_lost = False
     sd.aol_settings = None
     sd.events, sd.state_machine = Events(), StateMachine()
+    sd.events_prev = []
+    sd.CS_prev = car_state()
 
     def step(speed, *, armed, long_requested, event=None):
       state.vEgo = speed
@@ -210,7 +216,7 @@ class CardIntentTests(unittest.TestCase):
          mock.patch.object(sd, 'sm', sm, create=True), \
          mock.patch.object(sd, 'data_sample', side_effect=lambda: sample_car_state(sd, state, now)), \
          mock.patch.object(sd, 'update_events'), mock.patch.object(sd, 'update_alerts'), \
-         mock.patch.object(sd, 'update_conditional_mode'), mock.patch.object(sd, 'publish_selfdriveState'), mock.patch.object(sd, 'publish_axis_proof'):
+         mock.patch.object(sd, 'publish_selfdriveState'), mock.patch.object(sd, 'publish_axis_proof'):
       combined = step(1.40, armed=False, long_requested=True,
                       event=log.OnroadEvent.EventName.buttonEnable)
       self.assertEqual(combined.mode, 'combined')
@@ -672,10 +678,8 @@ class CardIntentTests(unittest.TestCase):
                          (held_ticks != CRUISE_LONG_PRESS, held_ticks == CRUISE_LONG_PRESS))
 
 
-class IpcAxisContractTests(unittest.TestCase):
-  _authority_callers = availability_fixture.IoniqAvailabilityTests._authority_callers
+class IpcAxisContractTests(availability_fixture.IoniqAuthorityFixture):
 
-  _ioniq_availability_callers = availability_fixture.IoniqAvailabilityTests._ioniq_availability_callers
 
   def test_fresh_ioniq_input_gets_full_publication_lease(self):
     from openpilot.starpilot.aol.runtime import current_axis
@@ -776,7 +780,7 @@ class IpcAxisContractTests(unittest.TestCase):
                       0x1BA: 24, 0x1E5: 16, 0x36A: 16})
         stock = CarInterface.get_params(CAR.HYUNDAI_IONIQ_6, fp, [], False, False, False)
         cp = build_ioniq6_hda2_long_candidate(stock, fp)
-        self.assertIsNotNone(cp)
+        assert cp is not None
         # Mirror Card's saved-AOL marker before publishing the LONG candidate.
         cp.safetyConfigs[-1].safetyParam |= 0x0800
         pm = messaging.PubMaster(['aolIntentWire'])
@@ -860,6 +864,7 @@ class IpcAxisContractTests(unittest.TestCase):
       card.sm.update_msgs(now / 1e9, frames)
       fault = card.aol_disarming_fault(cs if state is None else state,
         int(card.sm.logMonoTime['onroadEvents']), now)
+      assert card.aol_card_intent is not None
       card.aol_card_intent.update(cs if state is None else state, fault_active=fault, now_ns=now,
                                  standard_enabled=sd.enabled)
       return fault
@@ -1185,6 +1190,7 @@ class IpcAxisContractTests(unittest.TestCase):
 
   def test_car_state_timeout_retains_only_original_fresh_valid_sample(self):
     sd = SelfdriveD.__new__(SelfdriveD)
+    sd.requested_experimental_mode = False
     sd.car_state_sock = object()
     sd.CS_prev = car_state()
     sd.aol_car_state_log_ns = 0
@@ -1249,6 +1255,7 @@ class IpcAxisContractTests(unittest.TestCase):
         return True
 
     sd = SelfdriveD.__new__(SelfdriveD)
+    sd.requested_experimental_mode = False
     sd.CP = car.CarParams.new_message(passive=False, openpilotLongitudinalControl=True)
     self.enterContext(mock.patch.object(sd, 'sm', SM(), create=True))
     sd.events = Events()
@@ -1275,7 +1282,6 @@ class IpcAxisContractTests(unittest.TestCase):
     sd.nostalgia_paddle_cancel = False
     self.enterContext(mock.patch.object(sd, 'data_sample', car_state))
     self.enterContext(mock.patch.object(sd, 'update_events', lambda _cs: sd.events.clear()))
-    sd.update_conditional_mode = mock.Mock()
     sd.publish_selfdriveState = mock.Mock()
     sd.publish_axis_proof = mock.Mock()
 
@@ -1333,6 +1339,7 @@ class IpcAxisContractTests(unittest.TestCase):
         return True
 
     sd = SelfdriveD.__new__(SelfdriveD)
+    sd.requested_experimental_mode = False
     sd.CP = car.CarParams.new_message(passive=False, openpilotLongitudinalControl=True)
     self.enterContext(mock.patch.object(sd, 'sm', SM(), create=True))
     sd.events, sd.state_machine, sd.AM = Events(), StateMachine(), AlertManager()
@@ -1357,7 +1364,6 @@ class IpcAxisContractTests(unittest.TestCase):
     state.steerFaultTemporary = True
     self.enterContext(mock.patch.object(sd, 'data_sample', return_value=state))
     self.enterContext(mock.patch.object(sd, 'update_events', lambda _cs: sd.events.clear()))
-    sd.update_conditional_mode = mock.Mock()
     sd.publish_selfdriveState = mock.Mock()
     sd.publish_axis_proof = mock.Mock()
     native = SimpleNamespace(requestedLateral=False, requestedLongitudinal=False,
@@ -1574,6 +1580,7 @@ class IpcAxisContractTests(unittest.TestCase):
     for aol in (True, False):
       with self.subTest(aol=aol):
         sd = SelfdriveD.__new__(SelfdriveD)
+        sd.requested_experimental_mode = False
         sd.CP = cp
         sm = SM(aolSafetyWire=b'', pandaStates=[],
                 driverMonitoringState=SimpleNamespace(alertLevel=0, lockout=False, alwaysOnLockout=False),
@@ -1595,8 +1602,8 @@ class IpcAxisContractTests(unittest.TestCase):
         sd.aol_settings = None
         sd.nostalgia_paddle_cancel = False
         sd.events, sd.state_machine = Events(), StateMachine()
+        sd.events_prev = []
         sd.update_alerts = mock.Mock()
-        sd.update_conditional_mode = mock.Mock()
         sd.publish_selfdriveState = mock.Mock()
         sd.publish_axis_proof = mock.Mock()
         self.enterContext(mock.patch.object(sd, 'update_events', lambda _cs, sd=sd: sd.events.clear()))
@@ -1686,13 +1693,15 @@ class IpcAxisContractTests(unittest.TestCase):
     sm.alive = dict(sm.valid)
     sm.logMonoTime, sm.recv_time = {'pandaStates': 0}, {'pandaStates': 0.0}
 
+    bootstrap_sm = sm
+
     def refresh():
       # IPC receipt follows production by 1us; float seconds need not round-trip ns.
-      sm.logMonoTime.update(carControl=now[0] - 1_000, deviceState=now[0] - 1_000)
-      sm.recv_time.update(carControl=now[0] / 1e9, deviceState=now[0] / 1e9)
+      bootstrap_sm.logMonoTime.update(carControl=now[0] - 1_000, deviceState=now[0] - 1_000)
+      bootstrap_sm.recv_time.update(carControl=now[0] / 1e9, deviceState=now[0] / 1e9)
       for service in ('carControl', 'deviceState'):
-        self.assertLessEqual(sm.logMonoTime[service], int(sm.recv_time[service] * 1e9))
-        self.assertLessEqual(int(sm.recv_time[service] * 1e9), now[0])
+        self.assertLessEqual(bootstrap_sm.logMonoTime[service], int(bootstrap_sm.recv_time[service] * 1e9))
+        self.assertLessEqual(int(bootstrap_sm.recv_time[service] * 1e9), now[0])
 
     def parse_state(selected):
       stamp = now[0] + offset
@@ -1826,6 +1835,7 @@ class IpcAxisContractTests(unittest.TestCase):
     for aol in (True,):
       with self.subTest(aol=aol):
         sd = SelfdriveD.__new__(SelfdriveD)
+        sd.requested_experimental_mode = False
         sd.CP = cp
         sm = SM(aolSafetyWire=b'', pandaStates=[],
                 driverMonitoringState=SimpleNamespace(alertLevel=0, lockout=False, alwaysOnLockout=False),
@@ -1847,8 +1857,8 @@ class IpcAxisContractTests(unittest.TestCase):
         sd.aol_settings = None
         sd.nostalgia_paddle_cancel = False
         sd.events, sd.state_machine = Events(), StateMachine()
+        sd.events_prev = []
         sd.update_alerts = mock.Mock()
-        sd.update_conditional_mode = mock.Mock()
         sd.publish_selfdriveState = mock.Mock()
         sd.publish_axis_proof = mock.Mock()
         self.enterContext(mock.patch.object(sd, 'update_events', lambda _cs, sd=sd: sd.events.clear()))
@@ -1906,6 +1916,7 @@ class IpcAxisContractTests(unittest.TestCase):
 
     def driver(aol_enabled):
       sd = SelfdriveD.__new__(SelfdriveD)
+      sd.requested_experimental_mode = False
       sd.CP = car.CarParams.new_message(passive=False, openpilotLongitudinalControl=True)
       self.enterContext(mock.patch.object(sd, 'sm', SM(), create=True))
       sd.events = Events()
@@ -1924,7 +1935,6 @@ class IpcAxisContractTests(unittest.TestCase):
       sd.nostalgia_paddle_cancel = False
       self.enterContext(mock.patch.object(sd, 'data_sample', car_state))
       sd.update_alerts = mock.Mock()
-      sd.update_conditional_mode = mock.Mock()
       sd.publish_selfdriveState = mock.Mock()
       sd.publish_axis_proof = mock.Mock()
       self.enterContext(mock.patch.object(sd, 'update_events',
@@ -2101,6 +2111,17 @@ class UiProcessIntentTests(unittest.TestCase):
     card.sm.processes = [SimpleNamespace(name=name, running=name not in failed, shouldBeRunning=True)
                          for name in ('ui', 'modeld', 'controlsd', 'card', 'pandad', 'unknown_service')]
     card.aol_process_fault_context.observe(card.sm, stamp + 1)
+
+  def test_manager_reorders_and_removes_ui(self):
+    from openpilot.starpilot.aol.intent import AolProcessFaultContext
+    ctx = AolProcessFaultContext()
+    sm = messaging.SubMaster(['managerState'], poll='managerState')
+    for stamp, names in enumerate((['card', 'ui'], ['ui', 'card'], ['card'], ['ui'], []), 1):
+      event = messaging.new_message('managerState', valid=True, logMonoTime=stamp)
+      event.managerState.processes = [{'name': n, 'running': n != 'ui', 'shouldBeRunning': True} for n in names]
+      sm.update_msgs(stamp * .01, [event.as_reader()])
+      ctx.observe(sm, stamp)
+      self.assertEqual(ctx.temporary_ui_failure(stamp, stamp), 'ui' in names)
 
   def test_actual_card_ui_fault_pause_recovery_and_ordinary_cancel_handoff(self):
     from openpilot.starpilot.aol.tests.test_ioniq6_stock_repair import stock

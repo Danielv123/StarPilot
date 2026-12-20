@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_SYS_SYS_H
+#define BOARD_SYS_SYS_H
 
 // ******************** critical ********************
 
@@ -35,7 +36,6 @@ extern uint8_t global_critical_depth;
 #define FAULT_INTERRUPT_RATE_CAN_3          (1UL << 4)
 #define FAULT_INTERRUPT_RATE_TACH           (1UL << 5)
 #define FAULT_INTERRUPT_RATE_INTERRUPTS     (1UL << 7)
-#define FAULT_INTERRUPT_RATE_SPI_DMA        (1UL << 8)
 #define FAULT_SELF_TEST_CPU                 (1UL << 9)
 #define FAULT_SELF_TEST_RAM                 (1UL << 10)
 #define FAULT_SELF_TEST_FLASH               (1UL << 11)
@@ -46,7 +46,6 @@ extern uint8_t global_critical_depth;
 #define FAULT_CLOCK                         (1UL << 16)
 #define FAULT_INTERRUPT_MISSING             (1UL << 17)
 #define FAULT_REGISTER_DIVERGENT            (1UL << 18)
-#define FAULT_INTERRUPT_RATE_CLOCK_SOURCE   (1UL << 20)
 #define FAULT_INTERRUPT_RATE_TICK           (1UL << 21)
 #define FAULT_INTERRUPT_RATE_EXTI           (1UL << 22)
 #define FAULT_INTERRUPT_RATE_SPI            (1UL << 23)
@@ -59,7 +58,12 @@ extern uint8_t global_critical_depth;
 
 // permanent faults put panda in the safe state until reset
 // TODO: enable faults one by one once their fleet rate is checked
+#ifdef PAIRED_SAFETY
+#define FAULT_SAFETY_REDUNDANCY (1UL << 30)
+#define PERMANENT_FAULTS FAULT_SAFETY_REDUNDANCY
+#else
 #define PERMANENT_FAULTS 0U
+#endif
 
 extern uint8_t fault_status;
 extern uint32_t faults;
@@ -81,3 +85,5 @@ extern volatile bool stop_mode_requested;
 #endif
 
 void set_power_save_state(bool enable);
+
+#endif  // BOARD_SYS_SYS_H

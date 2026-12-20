@@ -8,6 +8,15 @@ from openpilot.starpilot.galaxy.settings import PAGES, TTL, SettingsChanged, _se
 from openpilot.starpilot.ui.feature_settings_state import row_default
 
 
+def _reset_order(item):
+  _, row = item
+  # Resetting a Tesla assignment removes its Set Speed To slider. Handle the slider first
+  # so both requests still go through the normal source and availability checks.
+  if row.key.startswith('tesla_input:') and row.key.endswith(':speed'):
+    return -1
+  return 1 if row.default_value == 'Off' else 0
+
+
 def equivalent(current, default):
   if current == default:
     return True
@@ -71,7 +80,7 @@ class DefaultsRecovery:
           saved.generation != generation or not isinstance(selected, list) or not selected or
           any(type(i) is not int or not 0 <= i < len(saved.rows) for i in selected) or len(selected) != len(set(selected))):
         raise SettingsChanged('Settings recovery selection expired')
-      rows = tuple(sorted((saved.rows[i] for i in selected), key=lambda item: item[1].default_value == "Off"))
+      rows = tuple(sorted((saved.rows[i] for i in selected), key=_reset_order))
       if any(row_default(row, allow_inactive=True) is None for _, row in rows):
         raise SettingsChanged('Selected settings cannot be reset for this vehicle')
       intent = secrets.token_urlsafe(24)
@@ -99,8 +108,9 @@ class DefaultsRecovery:
       state = self.gateway.page(page, token, generation)
       with self.gateway.lock:
         fresh = self.gateway.views[state['view']].rows
-      candidates = [(i, row) for i, row in enumerate(fresh) if row_default(row, allow_inactive=True) is not None and
-                    row_default(row, allow_inactive=True).key == row_default(original, allow_inactive=True).key]
+      default = row_default(original, allow_inactive=True)
+      candidates = [(i, row) for i, row in enumerate(fresh)
+                    if default is not None and (current := row_default(row, allow_inactive=True)) is not None and current.key == default.key]
       if len(candidates) != 1:
         return {'saved': False, 'applied': applied, 'reason': 'Settings became unavailable', 'refresh': True}
       index, row = candidates[0]

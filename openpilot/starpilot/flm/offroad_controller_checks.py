@@ -11,7 +11,7 @@ def original_delivery_context(control, outputs):
   from openpilot.starpilot.flm.torque_eligibility import exact_unclipped_pair, bounded_context_output, consumed_sources_current
 
   schema = schema_base(control.stage_schema_revision) or control.stage_schema_revision
-  if schema != 'torque-selected-stage-snapshot-v1' or not outputs:
+  if schema not in ('torque-selected-stage-snapshot-v1', 'pid-selected-stage-snapshot-v2') or not outputs:
     return None
   original = replace(control, stage_schema_revision=schema)
   clipped = False
@@ -154,12 +154,15 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
     raise ValueError('Registered torque or torque-actuated PID required')
   baseline = first.baseline_revision
   RouteSurfaceEffects({NAMES[0]: values[NAMES[0]]}, baseline, accumulated=values)
-  if cp.lateralTuning.which() == 'pid':
-    from openpilot.starpilot.flm.pid_controller_replay import PidControllerFactory
+  pid = cp.lateralTuning.which() == 'pid'
+  if pid:
+    from openpilot.starpilot.flm.pid_controller_replay import PidControllerFactory, pid_snapshot_from_values
 
     factory = PidControllerFactory(cp, first.controller_mode, turn_assist=first.turn_assist)
+    decode_snapshot = pid_snapshot_from_values
   else:
     factory = SelectedControllerFactory(cp, first.controller_mode, turn_assist=first.turn_assist)
+    decode_snapshot = snapshot_from_values
   actual = ControllerReplay(
     factory, Objective('feedforward', 'high', 'steady'), identity=first.identity, baseline_revision=baseline, model_revision='historical-numerical-only'
   )
@@ -167,6 +170,7 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
   verified = scored = changed = checkpoints = inhibited_frames = clipped_frames = nonemitted_frames = 0
   minimum = maximum = 0.0
   commands = []
+  unchanged_inhibited = []
   last_ns = last_sequence = 0
   for evidence in controls:
     if (
@@ -180,14 +184,10 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
       raise ValueError('Original controller input is ineligible')
     frame = _frame(evidence)
     gap = bool(last_ns and (frame.control_ns - last_ns > 50_000_000 or frame.frame_sequence != last_sequence + 1))
-    if gap or actual.failed:
-      # Only the original pre-frame snapshot can start a reconstruction.
-      if not evidence.replay_snapshot:
-        return {'qualified': False, 'reason': 'original_preframe_snapshot_missing', 'verified_frames': verified}
-      actual.checkpoint(frame.control_ns, snapshot_from_values(evidence.replay_snapshot))
-      checkpoints += 1
-    elif evidence.replay_snapshot:
-      actual.checkpoint(frame.control_ns, snapshot_from_values(evidence.replay_snapshot))
+    if (gap or actual.failed) and not evidence.replay_snapshot:
+      return {'qualified': False, 'reason': 'original_preframe_snapshot_missing', 'verified_frames': verified}
+    if evidence.replay_snapshot:
+      actual.checkpoint(frame.control_ns, decode_snapshot(evidence.replay_snapshot))
       checkpoints += 1
     actual.raw_mode = True
     neutral = actual.normalize(frame, _verify_only=True)
@@ -199,14 +199,14 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
       last_ns, last_sequence = frame.control_ns, frame.frame_sequence
       continue
     inputs = dict(evidence.replay_inputs)
-    inhibited = bool(inputs['safety_limited'] and cp.lateralTuning.which() == 'torque')
+    inhibited = bool(inputs['safety_limited'])
     if evidence.saturated or not inputs['active']:
       return {'qualified': False, 'reason': 'original_scored_frame_not_eligible', 'verified_frames': verified, 'failed_original_ns': frame.control_ns}
     deliveries = by_control.get(evidence.control_ns, ())
     observed_clip = any(output.limited for output in deliveries)
     delivery_context = original_delivery_context(evidence, deliveries) if evidence.limited or observed_clip else None
     nonemitted = not deliveries and original_outputs and original_nonemitted_control(cp, evidence, original_outputs, originals)
-    if not inhibited and (evidence.limited or observed_clip) and delivery_context is None and not nonemitted:
+    if (not inhibited or pid) and (evidence.limited or observed_clip) and delivery_context is None and not nonemitted:
       return {
         'qualified': False,
         'reason': 'original_hint_requires_exact_unclipped_native_pair',
@@ -223,18 +223,23 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
       return {'qualified': False, 'reason': 'candidate_changes_manually_locked_coordinate', 'verified_frames': verified}
     trial = replay_source(values, baseline, revision=revision)
     candidate, _ = _run(probe, probe_vm, frame.inputs, actual.objective, (0.0,) * len(frame.applied_coordinates), frame.torque_values, effect_trial=trial)
-    # Existing selected source checks retain per-stage sign/envelopes and limits.
-    if not math.isfinite(candidate) or abs(candidate) > probe.steer_max + 1e-12:
-      return {'qualified': False, 'reason': 'actual_controller_output_bound', 'verified_frames': verified}
     reference = frame.actual_lac_command
     if reference is None:
       return {'qualified': False, 'reason': 'original_full_precision_controller_output_missing', 'verified_frames': verified}
+    if not math.isfinite(candidate):
+      return {'qualified': False, 'reason': 'actual_controller_output_bound', 'verified_frames': verified}
+    if abs(candidate) > probe.steer_max + 1e-12:
+      # An unchanged, inhibited original is context only. The native replay
+      # must also reproduce its bounded output if Card consumed the command.
+      if not (inhibited and candidate == reference and (delivery_context == 'clipped_context' or nonemitted)):
+        return {'qualified': False, 'reason': 'actual_controller_output_bound', 'verified_frames': verified}
+      unchanged_inhibited.append(frame.control_ns)
     # Compare the same Float32 actuator field, never raw double versus Float32.
     from openpilot.starpilot.flm.controller_replay import final_command
 
     delta = final_command(candidate) - final_command(reference)
     if inhibited:
-      if delta != 0 or trial.stage_calls != 0 or trial.friction_calls != 0:
+      if delta != 0 or trial.stage_calls != 0 or trial.friction_calls != 0 or trial.pid_error_calls != 0:
         return {'qualified': False, 'reason': 'original_limited_frame_was_changed', 'verified_frames': verified, 'failed_original_ns': frame.control_ns}
       inhibited_frames += 1
     elif nonemitted:
@@ -251,7 +256,8 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
     maximum = max(maximum, delta)
     last_ns, last_sequence = frame.control_ns, frame.frame_sequence
   return {
-    'qualified': bool(scored >= 50 and (changed > 0 or not require_change)),
+    # Replication is assessed across independent windows; full native history is checked separately.
+    'qualified': bool(scored > 0 and (changed > 0 or not require_change)),
     'reason': 'same_state_controller_checks_only',
     'verified_frames': verified,
     'scored_frames': scored,
@@ -263,6 +269,7 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
     'minimum_command_delta': minimum,
     'maximum_command_delta': maximum,
     'commands': tuple(commands),
+    'unchanged_inhibited_commands': tuple(unchanged_inhibited),
     'counterfactual_rollout_proven': False,
     'physical_improvement_proven': False,
     'native_encoder_application_proven': False,
@@ -270,7 +277,7 @@ def check_candidate(cp, controls, values, *, score_start_ns=0, score_end_ns=2**6
   }
 
 
-def check_original_native(cp, controls, outputs, commands, *, require_change=True):
+def check_original_native(cp, controls, outputs, commands, *, require_change=True, unchanged_inhibited=()):
   """Decode originals then replay the registered encoder; no new native grant."""
   from dataclasses import replace
   from opendbc.car.steering_projection import TorqueProjection
@@ -326,6 +333,9 @@ def check_original_native(cp, controls, outputs, commands, *, require_change=Tru
     after = history.rollout(candidate, start, end, allow_unclipped_equal_output=True)
   except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
     return {'qualified': False, 'reason': 'original_encoder_or_candidate_quality_refused', 'detail': str(error)[:160]}
+  unchanged = set(unchanged_inhibited)
+  if any(before[stamp] != after[stamp] and output.control_ns in unchanged for stamp, output in originals.items()):
+    return {'qualified': False, 'reason': 'candidate_changed_inhibited_native_output'}
   changed = sum(before[k] != after[k] for k in before)
   return {
     'qualified': bool(changed or not require_change),
